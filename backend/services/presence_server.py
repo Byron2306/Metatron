@@ -4370,6 +4370,29 @@ class PresenceHandler(SimpleHTTPRequestHandler):
                 )
                 return
 
+        # Reject invalid academic anchor declarations before model inference.
+        # Registry identity is caller-declared, not independently attested.
+        if _reasoned_review:
+            _anchors = body.get("verified_review_anchors")
+            _digest = body.get("verified_review_manuscript_sha256")
+            if not (
+                isinstance(_anchors, list)
+                and 0 < len(_anchors) <= 1000
+                and all(
+                    isinstance(a, str)
+                    and re.fullmatch(r"[PC][1-9]\d*", a)
+                    for a in _anchors
+                )
+                and len(set(_anchors)) == len(_anchors)
+                and isinstance(_digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", _digest)
+            ):
+                self._json_response({
+                    "reason": "invalid_review_anchor_registry",
+                    "reasoned_provider_status": "error",
+                }, 422)
+                return
+
         text = body.get("text", "").strip()
         document_evidence = body.get("document_evidence")
         if not document_evidence:
@@ -5189,10 +5212,35 @@ class PresenceHandler(SimpleHTTPRequestHandler):
 
             # DIO response-bound evidence is NOT constitutional approval.
             from backend.services.response_evidence import examine as _dio_examine_response
+            _explicit_anchors = None
+            if _reasoned_review:
+                _declared = body.get("verified_review_anchors")
+                _manuscript_digest = body.get("verified_review_manuscript_sha256")
+                if not (
+                    isinstance(_declared, list)
+                    and bool(_declared)
+                    and len(_declared) <= 1000
+                    and len(set(map(str, _declared))) == len(_declared)
+                    and all(
+                        isinstance(a, str)
+                        and re.fullmatch(r"[PC][1-9]\d*", a)
+                        for a in _declared
+                    )
+                    and isinstance(_manuscript_digest, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", _manuscript_digest)
+                ):
+                    self._json_response({
+                        "reason": "invalid_review_anchor_registry",
+                        "reasoned_provider_status": "error",
+                    }, 422)
+                    return
+                _explicit_anchors = [f"[{a}]" for a in _declared]
+
             _dio_review_receipt = (_dio_examine_response(
                 prompt=text,
                 response=final_response_text,
                 model=str(result.get("model") or ""),
+                evidence_anchors=_explicit_anchors,
             ) if _reasoned_review else None)
             self._json_response({
                 "response": final_response_text,

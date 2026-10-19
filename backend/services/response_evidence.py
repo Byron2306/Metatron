@@ -17,9 +17,16 @@ def examine(*, prompt: str, response: str, model: str, evidence_anchors: list[st
     prompt = prompt if isinstance(prompt, str) else ''
     response = response if isinstance(response, str) else ''
     model = model if isinstance(model, str) else ''
-    anchors = list(evidence_anchors or [])
-    if not anchors:
+    if evidence_anchors is None:
         anchors = sorted(set(re.findall(r'\[(?:P|C)\d+\]', prompt)))
+    else:
+        if not isinstance(evidence_anchors, list) or any(
+            not isinstance(a, str) or
+            not re.fullmatch(r'\[(?:P|C)[1-9]\d*\]', a)
+            for a in evidence_anchors
+        ):
+            raise ValueError("invalid_explicit_evidence_anchors")
+        anchors = sorted(set(evidence_anchors))
     used = sorted(set(re.findall(r'\[(?:P|C)\d+\]', response)))
     unsupported = sorted(set(used) - set(anchors))
     missing = sorted(set(anchors) - set(used))
