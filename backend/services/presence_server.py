@@ -4853,7 +4853,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # their own sources instead of citing the retrieved ones.
         _retrieval_result = (assessment_record.retrieval_result or {}) if assessment_record else {}
         _retrieval_frags = _retrieval_result.get("fragments", [])
-        if _retrieval_frags:
+        if _retrieval_frags and not _reasoned_review:
             _lines = ["Here are the most recent sources I found on this topic:"]
             for _i, _f in enumerate(_retrieval_frags[:5], 1):
                 _title = _f.get("title", "Untitled")
@@ -4909,7 +4909,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # answer deterministically from the stored retrieval memory rather than
         # letting the model substitute constitutional context as "articles".
         _session_retrieval = _SESSION_LAST_RETRIEVAL.get(request_token or "", {})
-        if _is_source_synthesis_request(text):
+        if not _reasoned_review and _is_source_synthesis_request(text):
             _synthesis_response = _build_retrieval_synthesis_response(text, _session_retrieval)
             if _synthesis_response:
                 log_layer("inference_engine", "RETRIEVAL_SYNTHESIS_FOLLOWUP", f"{len((_session_retrieval.get('fragments') or [])[:3])} fragments")
@@ -5047,11 +5047,15 @@ class PresenceHandler(SimpleHTTPRequestHandler):
                     response_text = parts[0].strip()
 
             model_response_after_thinking = response_text.strip()
-            if FEATURE_PASSTHROUGH_MODE:
-                # Bypass all expression/continuity contracts for a true model baseline.
+            if FEATURE_PASSTHROUGH_MODE or _reasoned_review:
+                # Authorized reasoned reviews preserve the model's candidate text.
+                # Academic and constitutional validation happens downstream.
                 final_response_text = model_response_after_thinking
                 response_source = "model"
-                response_source_detail = "passthrough_mode"
+                response_source_detail = (
+                    "reasoned_model_passthrough"
+                    if _reasoned_review else "passthrough_mode"
+                )
             else:
                 response_text, thinking_map = _enforce_expression_contract(
                     text,
