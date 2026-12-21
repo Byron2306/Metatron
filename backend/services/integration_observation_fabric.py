@@ -360,8 +360,14 @@ def _tvr_receipt_links(record: dict[str, Any]) -> dict[str, Any]:
             "file_sha256": _list_unique([
                 (item.get("hashes") or {}).get("sha256")
                 for item in files
-                if isinstance(item, dict)
+                if isinstance(item, dict) and not isinstance(item.get("hashes"), list)
             ]),
+            # Preserve list entries in payload.artifact_evidence without inferring an algorithm.
+            **({"unclassified_hash_list_indices": [
+                i for i, item in enumerate(files)
+                if isinstance(item, dict) and isinstance(item.get("hashes"), list) and item["hashes"]
+            ]} if any(isinstance(item, dict) and isinstance(item.get("hashes"), list)
+                      and item["hashes"] for item in files) else {}),
         },
         "response": {
             "action_ids": _list_unique([

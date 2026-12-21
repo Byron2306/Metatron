@@ -77,7 +77,7 @@ async def approve_decision(
 
     actor = current_user.get("email", current_user.get("id", "unknown"))
     authority = GovernanceDecisionAuthority(db)
-    await authority.approve_decision(
+    outcome = await authority.approve_decision(
         decision_id=decision_id,
         actor=actor,
         notes=request.notes,
@@ -86,7 +86,18 @@ async def approve_decision(
     )
 
     execution_summary: Optional[Dict[str, Any]] = None
-    if request.execute_now:
+    if isinstance(outcome, dict) and outcome.get("found") is False:
+        raise HTTPException(status_code=404, detail="Decision not found")
+    if not isinstance(outcome, dict) or outcome.get("found") is not True or outcome.get("decision_id") != decision_id:
+        raise HTTPException(status_code=500, detail="Unconfirmed approval")
+    if outcome.get("denied") is True:
+        return {"success": False, "decision_id": decision_id, "status": "denied", "execution_summary": None}
+    state = outcome.get("execution_status")
+    if outcome.get("denied", False) is not False or outcome.get("notation_valid", True) is not True or state not in ("policy_only", "pending_executor"):
+        raise HTTPException(status_code=500, detail="Unconfirmed approval")
+    if (state == "pending_executor") != bool(outcome.get("related_queue_id")):
+        raise HTTPException(status_code=500, detail="Inconsistent queue reference")
+    if request.execute_now and state == "pending_executor":
         execution_summary = await GovernanceExecutorService(db).process_approved_decisions(limit=100)
 
     return {

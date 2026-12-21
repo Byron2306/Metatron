@@ -314,7 +314,7 @@ class WorldModelService:
     async def calculate_risk(self, entity_id: str) -> float:
         """Recompute and persist a simple risk score for an entity."""
         entities = getattr(self, "entities", None)
-        if not entities:
+        if entities is None:
              return 0.0
         doc = await entities.find_one({"id": entity_id})
         if not doc:

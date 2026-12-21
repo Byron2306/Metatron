@@ -431,6 +431,8 @@ class SOAREngine:
             return "queued"
         if status in {"failed", "error"}:
             return "failed"
+        if status == "indeterminate" and "mcp_result" in result:
+            return "indeterminate"
         return "applied"
 
     def _actual_effect_receipt(self, execution: "PlaybookExecution") -> Dict[str, Any]:
@@ -493,7 +495,11 @@ class SOAREngine:
             "verified": sum(1 for effect in effects if effect["verification"] in {"verified", "externally_verified"}),
             "unverified": sum(1 for effect in effects if effect["verification"] == "unverified"),
         }
-        if counts["attempted"] and counts["denied"] == counts["attempted"]:
+        if effects and all(effect["outcome"] == "indeterminate" for effect in effects):
+            effect_verification = "indeterminate"
+        elif any(effect["outcome"] == "indeterminate" for effect in effects):
+            effect_verification = "partial"
+        elif counts["attempted"] and counts["denied"] == counts["attempted"]:
             effect_verification = "denied"
         elif counts["attempted"] and counts["failed"] == counts["attempted"]:
             effect_verification = "failed"
@@ -1622,7 +1628,7 @@ class SOAREngine:
                 step_result["status"] = (
                     "completed" if effect_outcome == "applied" else effect_outcome
                 )
-                if effect_outcome in {"denied", "queued", "failed"}:
+                if effect_outcome in {"denied", "queued", "failed", "indeterminate"}:
                     all_success = False
                 step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -1885,10 +1891,12 @@ class SOAREngine:
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
             
-            # MCP execution succeeded - return the result
+            status = str(mcp_result.get("status") or "").strip().lower()
+            if status not in {"completed", "denied", "failed", "error", "queued", "pending", "awaiting_approval"}:
+                status = "indeterminate"
             return {
                 "action": action.value,
-                "status": "completed",
+                "status": status,
                 "mcp_tool_id": deception_actions[action],
                 "mcp_result": mcp_result,
                 "timestamp": datetime.now(timezone.utc).isoformat()
