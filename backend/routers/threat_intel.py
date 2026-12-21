@@ -3,7 +3,7 @@ Threat Intelligence Router
 """
 from fastapi import APIRouter, HTTPException, Depends
 from typing import Optional, List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .dependencies import get_current_user, check_permission
 
@@ -25,11 +25,11 @@ except ImportError:
 router = APIRouter(prefix="/threat-intel", tags=["Threat Intelligence"])
 
 class IOCCheckRequest(BaseModel):
-    value: str
+    value: str = Field(..., min_length=1, max_length=2048)
     ioc_type: Optional[str] = None
 
 class BulkIOCCheckRequest(BaseModel):
-    values: List[str]
+    values: List[str] = Field(..., min_length=1, max_length=100)
     ioc_type: Optional[str] = None
 
 @router.get("/stats")
@@ -50,7 +50,8 @@ async def check_indicator(request: IOCCheckRequest, current_user: dict = Depends
         "matched": match.matched,
         "query_value": match.query_value,
         "query_type": match.query_type,
-        "matched_at": match.matched_at
+        "matched_at": match.matched_at,
+        "feed_health": match.feed_health,
     }
     
     if match.indicator:
@@ -69,7 +70,8 @@ async def check_indicators_bulk(request: BulkIOCCheckRequest, current_user: dict
         result = {
             "matched": match.matched,
             "query_value": match.query_value,
-            "query_type": match.query_type
+            "query_type": match.query_type,
+            "feed_health": match.feed_health,
         }
         if match.indicator:
             from dataclasses import asdict

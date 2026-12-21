@@ -101,9 +101,10 @@ def create_token(user_id: str, email: str) -> str:
 
 
 def _is_local_request(request: Request) -> bool:
-    # Prefer X-Forwarded-For when behind reverse proxy.
-    xff = request.headers.get("x-forwarded-for", "")
-    client_ip = (xff.split(",")[0].strip() if xff else (request.client.host if request.client else "")).lower()
+    # Never infer trust from X-Forwarded-For here: clients can forge it unless a
+    # separately configured, trusted-proxy middleware has sanitized the header.
+    # Use the transport peer address and fail closed for unknown proxy peers.
+    client_ip = (request.client.host if request.client else "").lower()
     trusted = {
         "127.0.0.1",
         "::1",
@@ -116,7 +117,7 @@ def _is_local_request(request: Request) -> bool:
 
     try:
         ip_obj = ipaddress.ip_address(client_ip)
-        return ip_obj.is_loopback or ip_obj.is_private
+        return ip_obj.is_loopback
     except Exception:
         return False
 

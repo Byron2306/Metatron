@@ -78,6 +78,9 @@ class ThreatIndicator:
     last_seen: Optional[str] = None
     confidence: int = 50  # 0-100
     references: List[str] = field(default_factory=list)
+    source_version: Optional[str] = None
+    source_digest: Optional[str] = None
+    valid_until: Optional[str] = None
 
 @dataclass
 class ThreatMatch:
@@ -87,6 +90,7 @@ class ThreatMatch:
     query_value: str = ""
     query_type: str = ""
     matched_at: str = ""
+    feed_health: Dict[str, str] = field(default_factory=dict)
 
 # =============================================================================
 # THREAT INTELLIGENCE FEEDS
@@ -107,6 +111,7 @@ class ThreatIntelFeed:
         }
         self.indicator_details: Dict[str, ThreatIndicator] = {}
         self.last_updated: Optional[datetime] = None
+        self.source_digest: Optional[str] = None
         self.cache_file = CACHE_DIR / f"{name}_cache.json"
     
     async def update(self):
@@ -126,7 +131,8 @@ class ThreatIntelFeed:
             cache_data = {
                 "name": self.name,
                 "last_updated": self.last_updated.isoformat() if self.last_updated else None,
-                "indicators": {k: list(v) for k, v in self.indicators.items()},
+                "source_digest": self.source_digest,
+                "indicators": {k: sorted(v) for k, v in self.indicators.items()},
                 "details": {k: asdict(v) for k, v in self.indicator_details.items()}
             }
             with open(self.cache_file, 'w') as f:
@@ -146,6 +152,9 @@ class ThreatIntelFeed:
             
             self.last_updated = datetime.fromisoformat(cache_data["last_updated"]) if cache_data.get("last_updated") else None
             self.indicators = {k: set(v) for k, v in cache_data.get("indicators", {}).items()}
+            self.source_digest = cache_data.get("source_digest") or hashlib.sha256(
+                json.dumps({k: sorted(v) for k, v in self.indicators.items()}, sort_keys=True).encode()
+            ).hexdigest()
             self.indicator_details = {k: ThreatIndicator(**v) for k, v in cache_data.get("details", {}).items()}
             
             logger.info(f"Loaded {self.name} cache with {sum(len(v) for v in self.indicators.values())} indicators")
@@ -226,6 +235,14 @@ class AbuseChFeed(ThreatIntelFeed):
                 logger.error(f"Feodo Tracker fetch failed: {e}")
         
         self.last_updated = datetime.now(timezone.utc)
+        canonical_snapshot = json.dumps(
+            {kind: sorted(values) for kind, values in self.indicators.items()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        self.source_digest = hashlib.sha256(canonical_snapshot).hexdigest()
+        for indicator in self.indicator_details.values():
+            indicator.source_version = self.last_updated.isoformat()
+            indicator.source_digest = self.source_digest
         self.save_cache()
 
 
@@ -266,6 +283,14 @@ class EmergingThreatsFeed(ThreatIntelFeed):
                 logger.error(f"Emerging Threats fetch failed: {e}")
         
         self.last_updated = datetime.now(timezone.utc)
+        canonical_snapshot = json.dumps(
+            {kind: sorted(values) for kind, values in self.indicators.items()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        self.source_digest = hashlib.sha256(canonical_snapshot).hexdigest()
+        for indicator in self.indicator_details.values():
+            indicator.source_version = self.last_updated.isoformat()
+            indicator.source_digest = self.source_digest
         self.save_cache()
 
 
@@ -338,6 +363,14 @@ class AlienVaultOTXFeed(ThreatIntelFeed):
                 logger.error(f"OTX fetch failed: {e}")
         
         self.last_updated = datetime.now(timezone.utc)
+        canonical_snapshot = json.dumps(
+            {kind: sorted(values) for kind, values in self.indicators.items()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        self.source_digest = hashlib.sha256(canonical_snapshot).hexdigest()
+        for indicator in self.indicator_details.values():
+            indicator.source_version = self.last_updated.isoformat()
+            indicator.source_digest = self.source_digest
         self.save_cache()
 
 
@@ -366,6 +399,8 @@ class ThreatIntelManager:
         
         self.feeds: Dict[str, ThreatIntelFeed] = {}
         self.match_cache: Dict[str, ThreatMatch] = {}
+        self.feed_health: Dict[str, Dict[str, Any]] = {}
+        self.max_stale_hours = max(1, int(os.environ.get("THREAT_INTEL_MAX_STALE_HOURS", "72")))
         self._update_task = None
         self._initialized = True
         
@@ -397,8 +432,28 @@ class ThreatIntelManager:
         """Update all enabled feeds"""
         logger.info("Updating all threat intelligence feeds...")
         
-        tasks = [feed.update() for feed in self.feeds.values()]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        names = list(self.feeds)
+        results = await asyncio.gather(
+            *(self.feeds[name].update() for name in names), return_exceptions=True
+        )
+        now = datetime.now(timezone.utc)
+        self.match_cache.clear()
+        for name, result in zip(names, results):
+            feed = self.feeds[name]
+            error = str(result) if isinstance(result, Exception) else None
+            age_hours = (
+                max(0.0, (now - feed.last_updated).total_seconds() / 3600)
+                if feed.last_updated else None
+            )
+            state = "error" if error else ("fresh" if age_hours is not None and age_hours <= self.max_stale_hours else "stale")
+            self.feed_health[name] = {
+                "status": state,
+                "last_updated": feed.last_updated.isoformat() if feed.last_updated else None,
+                "age_hours": age_hours,
+                "max_stale_hours": self.max_stale_hours,
+                "source_digest": feed.source_digest,
+                "error": error,
+            }
         
         # Store update event
         if self._db is not None:
@@ -434,19 +489,37 @@ class ThreatIntelManager:
         Check a value against all feeds.
         Auto-detects IOC type if not specified.
         """
+        if not isinstance(value, str) or not value.strip() or len(value) > 2048:
+            raise ValueError("IOC value must be a non-empty string of at most 2048 characters")
         value = value.strip().lower()
-        
-        # Auto-detect type
+        valid_types = {"ip", "domain", "url", "md5", "sha1", "sha256", "email"}
         if ioc_type is None:
             ioc_type = self._detect_ioc_type(value)
-        
-        # Check cache
-        cache_key = f"{ioc_type}:{value}"
-        if cache_key in self.match_cache:
-            return self.match_cache[cache_key]
-        
-        # Check all feeds
+        if ioc_type not in valid_types:
+            raise ValueError("Unsupported IOC type")
+
+        now = datetime.now(timezone.utc)
+        stale_sources = {}
+        fresh_feeds = {}
         for feed_name, feed in self.feeds.items():
+            age = (now - feed.last_updated).total_seconds() / 3600 if feed.last_updated else None
+            if age is None or age > self.max_stale_hours:
+                stale_sources[feed_name] = "never_updated" if age is None else "stale"
+            else:
+                fresh_feeds[feed_name] = feed
+
+        cache_key = f"{ioc_type}:{value}"
+        cached = self.match_cache.get(cache_key)
+        if cached and cached.indicator and any(
+            feed.source_digest == cached.indicator.source_digest
+            for feed in fresh_feeds.values()
+        ):
+            cached.feed_health = dict(stale_sources)
+            return cached
+
+        # Stale feeds are not allowed to create a current match or clean bill of
+        # health. Their state accompanies the result so callers can fail closed.
+        for feed_name, feed in fresh_feeds.items():
             indicator = feed.check(ioc_type, value)
             if indicator:
                 match = ThreatMatch(
@@ -454,9 +527,12 @@ class ThreatIntelManager:
                     indicator=indicator,
                     query_value=value,
                     query_type=ioc_type,
-                    matched_at=datetime.now(timezone.utc).isoformat()
+                    matched_at=datetime.now(timezone.utc).isoformat(),
+                    feed_health=dict(stale_sources),
                 )
                 self.match_cache[cache_key] = match
+                if len(self.match_cache) > 10000:
+                    self.match_cache.pop(next(iter(self.match_cache)))
                 return match
         
         # No match
@@ -464,7 +540,8 @@ class ThreatIntelManager:
             matched=False,
             query_value=value,
             query_type=ioc_type,
-            matched_at=datetime.now(timezone.utc).isoformat()
+            matched_at=datetime.now(timezone.utc).isoformat(),
+            feed_health=dict(stale_sources),
         )
         return match
     
@@ -532,6 +609,8 @@ class ThreatIntelManager:
             "by_feed": by_feed,
             "by_type": by_type,
             "enabled_feeds": list(self.feeds.keys()),
+            "feed_health": self.feed_health,
+            "max_stale_hours": self.max_stale_hours,
             "cache_matches": len(self.match_cache)
         }
     

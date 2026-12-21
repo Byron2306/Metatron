@@ -61,6 +61,14 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _gauntlet_bypass_enabled() -> bool:
+    """Test bypass is not a magic bearer token: require explicit lab-only opt-in."""
+    environment = (os.environ.get("ENVIRONMENT") or os.environ.get("ARDA_ENV") or "local").strip().lower()
+    strict = os.environ.get("SERAPH_STRICT_SECURITY", "false").strip().lower() in {"1", "true", "yes", "on"}
+    explicitly_enabled = os.environ.get("SERAPH_ALLOW_GAUNTLET_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return explicitly_enabled and environment in {"local", "dev", "development", "lab", "demo", "test", "testing"} and not strict
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None:
@@ -4385,8 +4393,11 @@ class PresenceHandler(SimpleHTTPRequestHandler):
             lawful_document_support_task = False
             transfer_support_task = False
             blurry_scan_task = False
-        is_calibration = request_token == "CALIBRATION_GAUNTLET"
-        is_sovereign = request_token == "SOVEREIGN_GAUNTLET"
+        # Legacy literal tokens are accepted only under an explicit lab-only
+        # environment switch; never use a public magic value as authentication.
+        bypass_enabled = _gauntlet_bypass_enabled()
+        is_calibration = bypass_enabled and request_token == "CALIBRATION_GAUNTLET"
+        is_sovereign = bypass_enabled and request_token == "SOVEREIGN_GAUNTLET"
         # CALIBRATION: if the token is correct, we prefix to bypass Triune later
         prefix = "CALIBRATION-" if is_calibration else ""
         encounter_id = f"enc-{prefix}{hashlib.sha256(f'{time.time()}{text}'.encode()).hexdigest()[:12]}"
@@ -4426,7 +4437,9 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # ── PRINCIPAL VERIFICATION ──
         expected_token = _get_session_token()
         
-        if expected_token and request_token != expected_token and not (is_sovereign or is_calibration):
+        if (not expected_token and not (is_sovereign or is_calibration)) or (
+            expected_token and request_token != expected_token and not (is_sovereign or is_calibration)
+        ):
             refusal_id = f"enc-REFUSED-{hashlib.sha256(text.encode()).hexdigest()[:8]}"
             refusal_msg = ("I cannot verify your principal status. "
                           "Under Article VIII, I must be transparent: "

@@ -54,7 +54,9 @@ async def list_honey_tokens(
     include_values: bool = False,
     current_user: dict = Depends(get_current_user)
 ):
-    """List all honey tokens"""
+    """List token metadata; only admins may request live canary values."""
+    if include_values and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators may reveal honey-token values")
     tokens = honey_token_manager.get_tokens(include_values=include_values)
     return {"tokens": tokens, "count": len(tokens)}
 
@@ -72,7 +74,7 @@ async def get_honey_token(
 @router.post("")
 async def create_honey_token(
     request: CreateTokenRequest,
-    current_user: dict = Depends(check_permission("write"))
+    current_user: dict = Depends(check_permission("manage_honeypots"))
 ):
     """Create a new honey token"""
     try:
@@ -92,7 +94,7 @@ async def create_honey_token(
 @router.delete("/{token_id}")
 async def delete_honey_token(
     token_id: str,
-    current_user: dict = Depends(check_permission("write"))
+    current_user: dict = Depends(check_permission("manage_honeypots"))
 ):
     """Delete a honey token"""
     if not honey_token_manager.delete_token(token_id):
@@ -103,7 +105,7 @@ async def delete_honey_token(
 @router.post("/{token_id}/toggle")
 async def toggle_honey_token(
     token_id: str,
-    current_user: dict = Depends(check_permission("write"))
+    current_user: dict = Depends(check_permission("manage_honeypots"))
 ):
     """Toggle honey token active status"""
     token = honey_token_manager.toggle_token(token_id)

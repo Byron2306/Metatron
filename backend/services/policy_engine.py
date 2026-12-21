@@ -288,6 +288,20 @@ class PolicyEngine:
         decision_id = f"pdp-{uuid.uuid4().hex[:12]}"
         timestamp = datetime.now(timezone.utc).isoformat()
         
+        # Reject malformed context rather than letting ambiguous inputs drift into
+        # the permissive path. Confidence is a numeric probability in [0, 1].
+        if not isinstance(evidence_confidence, (int, float)) or not 0.0 <= evidence_confidence <= 1.0:
+            return self._deny_decision(
+                decision_id, timestamp, principal, action, ActionCategory.OBSERVE,
+                targets if isinstance(targets, list) else [],
+                "Evidence confidence must be between 0 and 1",
+            )
+        if not isinstance(targets, list) or not targets or any(not isinstance(t, str) or not t.strip() for t in targets):
+            return self._deny_decision(
+                decision_id, timestamp, principal, action, ActionCategory.OBSERVE, [],
+                "At least one valid target is required",
+            )
+
         # Determine action category
         category = self._get_action_category(action)
         
@@ -329,13 +343,14 @@ class PolicyEngine:
         if action in self.high_risk_actions:
             base_tier = ApprovalTier.TWO_PERSON
         
-        # Lower tier in emergency mode
-        if incident_mode == "emergency" and base_tier != ApprovalTier.TWO_PERSON:
-            if base_tier == ApprovalTier.REQUIRE_APPROVAL:
-                base_tier = ApprovalTier.SUGGEST
-            elif base_tier == ApprovalTier.SUGGEST:
-                base_tier = ApprovalTier.AUTO
-        
+        # Emergency context must never weaken an approval requirement. It may
+        # prioritize a request, but authorization remains at least as strict.
+        if incident_mode not in {"normal", "elevated", "emergency"}:
+            return self._deny_decision(
+                decision_id, timestamp, principal, action, category, targets,
+                "Invalid incident mode",
+            )
+
         # Elevate tier if low evidence confidence
         if evidence_confidence < 0.3 and base_tier == ApprovalTier.AUTO:
             base_tier = ApprovalTier.SUGGEST
@@ -416,6 +431,20 @@ class PolicyEngine:
             return False, "Decision not found or already processed"
         
         decision = self.pending_approvals[decision_id]
+        try:
+            issued_at = datetime.fromisoformat(decision.timestamp)
+            if issued_at.tzinfo is None:
+                issued_at = issued_at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            self.pending_approvals.pop(decision_id, None)
+            self.approval_votes.pop(decision_id, None)
+            return False, "Decision timestamp invalid; request denied"
+        if datetime.now(timezone.utc) > issued_at + timedelta(seconds=decision.ttl_seconds):
+            self.pending_approvals.pop(decision_id, None)
+            self.approval_votes.pop(decision_id, None)
+            return False, "Decision expired; reevaluation required"
+        if not approver or approver == decision.principal:
+            return False, "Requester cannot approve their own action"
         
         if decision.approval_tier == ApprovalTier.TWO_PERSON:
             # Track approval votes

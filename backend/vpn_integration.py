@@ -135,16 +135,12 @@ class WireGuardKeyManager:
             
             return private_key, public_key
             
-        except FileNotFoundError:
-            # wg command not available, generate using Python
-            logger.warning("WireGuard tools not installed, using fallback key generation")
-            # Generate 32-byte random key for Curve25519
-            private_bytes = secrets.token_bytes(32)
-            private_key = base64.b64encode(private_bytes).decode()
-            # Note: Proper public key derivation requires Curve25519
-            # This is a placeholder - real implementation needs cryptography library
-            public_key = base64.b64encode(hashlib.sha256(private_bytes).digest()).decode()
-            return private_key, public_key
+        except FileNotFoundError as exc:
+            # A hash of a private key is not a WireGuard Curve25519 public key.
+            # Fail closed rather than creating credentials that look valid but
+            # can never authenticate with a real WireGuard peer.
+            logger.error("WireGuard tools are required for valid key generation")
+            raise RuntimeError("WireGuard tools unavailable; refusing placeholder key generation") from exc
     
     @staticmethod
     async def generate_preshared_key() -> str:
@@ -205,6 +201,7 @@ class WireGuardServer:
                 "peers": [asdict(p) for p in self.peers.values()]
             }
             with open(config_file, 'w') as f:
+                os.chmod(config_file, 0o600)
                 json.dump(data, f, indent=2)
         except Exception as e:
             logger.error(f"Failed to save VPN config: {e}")

@@ -1232,7 +1232,7 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
 
         if action == "scan":
             rules_path = resolved_rules_path or str(payload.get("rules_path") or "/yara_rules")
-            target_path = str(payload.get("target_path") or "/tmp")
+            target_path = str(payload.get("target_path") or "/var/lib/seraph-ai/artifacts/integrations/yara")
             timeout_s = int(payload.get("timeout") or 180)
             if yara_bin:
                 cmd = [yara_bin, "-r", rules_path, target_path]
@@ -1407,26 +1407,122 @@ async def run_cuckoo(governance_context: Dict[str, Any] = None, params: Dict[str
         return _jobs[job_id]
 
 
+async def _clamd_request(command: bytes, content_path: Optional[Path] = None) -> str:
+    """Talk to the Compose ClamAV daemon using its bounded INSTREAM protocol."""
+    import struct
+    host = os.getenv("CLAMAV_HOST", "clamav")
+    port = int(os.getenv("CLAMAV_PORT", "3310"))
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3)
+    try:
+        writer.write(command)
+        if content_path is not None:
+            with content_path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(64 * 1024)
+                    if not chunk:
+                        break
+                    writer.write(struct.pack("!I", len(chunk)))
+                    writer.write(chunk)
+                    await writer.drain()
+            writer.write(struct.pack("!I", 0))
+        await writer.drain()
+        response = await asyncio.wait_for(reader.readuntil(b"\0"), timeout=90)
+        return response.rstrip(b"\0").decode("utf-8", errors="replace")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 async def run_clamav(governance_context: Dict[str, Any] = None, params: Dict[str, Any] = None) -> Dict[str, Any]:
     """Run ClamAV antivirus scan."""
     assert_governance_context(governance_context, action="integrations.run_clamav")
     payload = params or {}
     action = str(payload.get("action") or "scan").lower().strip()
-    scan_path = str(payload.get("scan_path") or "/tmp").strip()
+    scan_root = Path(os.getenv("CLAMAV_SCAN_ROOT", "/var/lib/seraph-ai/artifacts/integrations/clamav")).resolve()
+    scan_path = str(payload.get("scan_path") or scan_root).strip()
     job_id = await _new_running_job("clamav", {"action": action, "scan_path": scan_path, "params": payload})
     try:
+        if action == "status":
+            try:
+                version = await _clamd_request(b"zVERSION\0")
+                result = {"available": True, "service": os.getenv("CLAMAV_HOST", "clamav"), "version": version}
+            except Exception as exc:
+                result = {"available": False, "service": os.getenv("CLAMAV_HOST", "clamav"), "error": str(exc)}
+            await _persist_job(job_id, status="completed", result={"action": "status", "result": result})
+            return _jobs[job_id]
+
+        requested_target = Path(scan_path)
+        if requested_target.is_symlink():
+            await _persist_job(job_id, status="failed", result={"action": action, "error": "scan_path_symlink_not_allowed"})
+            return _jobs[job_id]
+        target = requested_target.resolve()
+        try:
+            if os.path.commonpath((str(scan_root), str(target))) != str(scan_root):
+                raise ValueError("scan_path must be inside the configured ClamAV staging directory")
+        except ValueError as exc:
+            await _persist_job(job_id, status="failed", result={"action": action, "error": str(exc)})
+            return _jobs[job_id]
+        if not target.exists() or target.is_symlink():
+            await _persist_job(job_id, status="failed", result={"action": action, "error": "scan_path_missing_or_symlink"})
+            return _jobs[job_id]
+
+        try:
+            await _clamd_request(b"zPING\0")
+            service_available = True
+        except Exception:
+            service_available = False
+
+        if service_available:
+            paths = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file() and not p.is_symlink()]
+            max_files = max(1, min(5000, int(os.getenv("CLAMAV_MAX_FILES_PER_SCAN", "500"))))
+            paths = paths[:max_files]
+            max_bytes = max(1024, int(os.getenv("CLAMAV_MAX_FILE_BYTES", str(24 * 1024 * 1024))))
+            max_total_bytes = max(max_bytes, int(os.getenv("CLAMAV_MAX_TOTAL_BYTES", str(256 * 1024 * 1024))))
+            infected = []
+            errors = []
+            scanned = 0
+            total_bytes = 0
+            for path in paths:
+                file_size = path.stat().st_size
+                if file_size > max_bytes:
+                    errors.append({"path": str(path.relative_to(scan_root)), "error": "file_exceeds_scan_size_limit"})
+                    continue
+                if total_bytes + file_size > max_total_bytes:
+                    errors.append({"path": str(path.relative_to(scan_root)), "error": "scan_total_size_limit_reached"})
+                    break
+                total_bytes += file_size
+                response = await _clamd_request(b"zINSTREAM\0", path)
+                scanned += 1
+                if "FOUND" in response:
+                    infected.append({"path": str(path.relative_to(scan_root)), "result": response})
+                elif not response.endswith("OK"):
+                    errors.append({"path": str(path.relative_to(scan_root)), "error": response})
+            result = {
+                "scanner": "clamd",
+                "scan_path": str(target),
+                "scanned_files": scanned,
+                "scanned_bytes": total_bytes,
+                "infected_count": len(infected),
+                "infected_files": infected,
+                "errors": errors,
+                "clean": scanned > 0 and not infected and not errors,
+                "partial": bool(errors),
+            }
+            status = "completed" if scanned > 0 and not errors else "failed"
+            await _persist_job(job_id, status=status, result={"action": action, "result": result})
+            if infected:
+                await _emit_integration_event("clamav_threat_detected", entity_refs=[str(target)], payload={"infected_files": infected, "count": len(infected)})
+            return _jobs[job_id]
+
         clam_bin = _tool_binary("clamscan") or _tool_binary("clamdscan")
         if not clam_bin:
-            # Try docker-based ClamAV
-            docker_bin = _tool_binary("docker")
-            if docker_bin:
-                cmd = [docker_bin, "run", "--rm", "-v", f"{scan_path}:/scandir:ro",
-                       "clamav/clamav:stable", "clamscan", "--recursive", "/scandir"]
-            else:
-                await _persist_job(job_id, status="failed", result={"error": "clamscan not found; install clamav or start clamav docker service"})
-                return _jobs[job_id]
-        else:
-            cmd = [clam_bin, "--recursive", "--infected", "--no-summary", scan_path]
+            await _persist_job(job_id, status="failed", result={
+                "action": action,
+                "error": "clamd_unavailable_and_no_local_scanner",
+                "service": os.getenv("CLAMAV_HOST", "clamav"),
+            })
+            return _jobs[job_id]
+        cmd = [clam_bin, "--recursive", "--infected", "--no-summary", scan_path]
 
         if action == "status":
             version_bin = _tool_binary("clamscan") or _tool_binary("clamdscan")
@@ -1602,11 +1698,13 @@ async def run_runtime_tool(
     payload = dict(params or {})
     payload["runtime_target"] = rt
     action = str(payload.get("action") or "").strip().lower()
-    context = governance_context or {
-        "approved": True,
-        "decision_id": "integration-runtime-direct",
-        "queue_id": "integration-runtime-direct",
-    }
+    # Never manufacture approval here. In strict/production mode the adapters
+    # require a context issued by the canonical governance executor. Local
+    # development may run without one according to governance_context policy.
+    context = governance_context
+    # Enforce governance before either server execution or agent queueing. The
+    # latter used to return before any adapter-level assertion ran.
+    assert_governance_context(context, action=f"integrations.run_runtime_tool:{t}")
     if rt in {"unified_agent_local", "unified_agent_remote", "agent", "unified_agent"}:
         db = get_db()
         resolved_agent_id = str(agent_id or "").strip()

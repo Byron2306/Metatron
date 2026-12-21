@@ -3,11 +3,12 @@ Honeypots Router
 ================
 Integrated with Seraph Deception Engine for campaign tracking.
 """
-from fastapi import APIRouter, HTTPException, Depends, WebSocket
+from fastapi import APIRouter, HTTPException, Depends, WebSocket, Request
 from datetime import datetime, timezone
 from typing import List, Dict, Any
 import uuid
 
+from backend.services.sensor_auth import verify_sensor_request
 from .dependencies import (
     HoneypotCreate, HoneypotResponse, HoneypotInteraction,
     get_current_user, get_db, check_permission
@@ -86,7 +87,13 @@ async def get_honeypots(current_user: dict = Depends(get_current_user)):
     return [HoneypotResponse(**h) for h in honeypots]
 
 @router.post("/{honeypot_id}/interaction")
-async def record_honeypot_interaction(honeypot_id: str, source_ip: str, action: str, data: dict = {}):
+async def record_honeypot_interaction(
+    honeypot_id: str,
+    source_ip: str,
+    action: str,
+    request: Request,
+    data: dict = {},
+):
     """Record an interaction with a honeypot (called by honeypot sensors)"""
     db = get_db()
     
@@ -94,6 +101,17 @@ async def record_honeypot_interaction(honeypot_id: str, source_ip: str, action: 
     honeypot = await db.honeypots.find_one({"id": honeypot_id}, {"_id": 0})
     if not honeypot:
         raise HTTPException(status_code=404, detail="Honeypot not found")
+    await verify_sensor_request(
+        request,
+        db,
+        expected_sensor_id=honeypot_id,
+        payload={
+            "honeypot_id": honeypot_id,
+            "source_ip": source_ip,
+            "action": action,
+            "data": data or {},
+        },
+    )
     
     # Determine threat level based on action
     threat_levels = {

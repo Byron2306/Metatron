@@ -232,7 +232,10 @@ async def quarantine_agent(
 # =============================================================================
 
 @router.post("/policy/evaluate")
-async def evaluate_policy(request: PolicyEvaluationRequest):
+async def evaluate_policy(
+    request: PolicyEvaluationRequest,
+    current_user: dict = Depends(check_permission("write")),
+):
     """
     Evaluate a policy decision.
     Returns permit/deny and constraints.
@@ -240,11 +243,13 @@ async def evaluate_policy(request: PolicyEvaluationRequest):
     from services.policy_engine import policy_engine
     
     decision = policy_engine.evaluate(
-        principal=request.principal,
+        principal=f"operator:{current_user.get('id', current_user.get('email', 'unknown'))}",
         action=request.action,
         targets=request.targets,
-        trust_state=request.trust_state,
-        role=request.role,
+        # Identity and role are derived from the authenticated account, not the
+        # caller-controlled request fields.
+        trust_state="trusted",
+        role={"admin": "admin", "analyst": "operator"}.get(current_user.get("role"), "agent"),
         tool_id=request.tool_id,
         evidence_confidence=request.evidence_confidence,
         incident_mode=request.incident_mode
@@ -471,14 +476,46 @@ async def execute_tool(
     """Execute a tool through the gateway"""
     from services.tool_gateway import tool_gateway
     
-    principal = f"operator:{current_user.get('email', 'unknown')}"
-    
+    principal = f"operator:{current_user.get('id', current_user.get('email', 'unknown'))}"
+
+    # The gateway previously received a caller-supplied trust_state and token ID
+    # but did not validate that capability token here. Bind execution to an active,
+    # signed, single-use token minted for this account, exact tool, and target.
+    from services.token_broker import token_broker
+    capability = token_broker.active_tokens.get(request.token_id)
+    if not capability or capability.tool_id != request.tool_id:
+        raise HTTPException(status_code=403, detail="No active capability for this tool")
+    if capability.principal != principal or capability.audience != "tool_gateway":
+        raise HTTPException(status_code=403, detail="Capability principal or audience mismatch")
+    target = next((
+        str(request.parameters[key])
+        for key in ("target", "host", "agent_id", "ip", "pid", "file_path")
+        if request.parameters.get(key) is not None
+    ), None)
+    if target is None:
+        if "*" not in capability.targets:
+            raise HTTPException(status_code=403, detail="Capability requires a target-bound request")
+        target = "*"
+    if capability.action not in {request.tool_id, f"execute:{request.tool_id}"}:
+        raise HTTPException(status_code=403, detail="Capability action does not authorize this tool")
+    valid, validation_message = token_broker.validate_token(
+        token_id=request.token_id,
+        principal=principal,
+        principal_identity=str(current_user.get("id", "")),
+        action=capability.action,
+        target=target,
+    )
+    if not valid:
+        raise HTTPException(status_code=403, detail=validation_message)
+
+    # Never accept trust state from an HTTP request. Until an authoritative
+    # attestation lookup is available at this boundary, run at unknown trust.
     execution = tool_gateway.execute(
         tool_id=request.tool_id,
         parameters=request.parameters,
         principal=principal,
         token_id=request.token_id,
-        trust_state=request.trust_state
+        trust_state="unknown",
     )
     
     return {

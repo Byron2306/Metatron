@@ -14,6 +14,8 @@ Can be run standalone or integrated into FastAPI's lifespan.
 """
 import asyncio
 import logging
+import hashlib
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Set
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -176,56 +178,92 @@ class CCEWorker:
             logger.info(f"CCE Worker: analyzed {success_count} sessions, {error_count} errors")
     
     async def _analyze_and_store(self, host_id: str, session_id: str) -> bool:
-        """Analyze a single session and store/trigger SOAR if needed"""
-        key = f"{host_id}:{session_id}"
-        
+        """Analyze one fixed session window under a Mongo-backed lease."""
+        now = datetime.now(timezone.utc)
+        bucket_seconds = max(self._analysis_cooldown_s, self.analysis_interval_s)
+        bucket = int(now.timestamp() // bucket_seconds)
+        window_id = hashlib.sha256(f"{host_id}:{session_id}:{bucket}".encode()).hexdigest()
+        owner = uuid.uuid4().hex
+        claim = self.db.cce_session_claims
         try:
-            # Run cognition analysis
-            summary = await self.engine.analyze_session(host_id, session_id, self.window_s)
-            
-            if not summary:
-                return False
-            
-            # Mark as analyzed
-            self._analyzed_sessions[key] = datetime.now(timezone.utc)
-            
-            # Only store if machine likelihood is noteworthy (>0.3)
-            if summary.get("machine_likelihood", 0) < 0.3:
-                return True
-            
-            # Check if we already have a recent summary for this session
-            existing = await self.db.cli_session_summaries.find_one(
+            await claim.update_one(
                 {
+                    "_id": window_id,
+                    "$or": [
+                        {"lease_until": {"$lte": now}},
+                        {"lease_until": {"$exists": False}},
+                    ],
+                },
+                {"$set": {
                     "host_id": host_id,
                     "session_id": session_id,
-                    "timestamp": {"$gte": (datetime.now(timezone.utc) - timedelta(seconds=self._analysis_cooldown_s)).isoformat()}
-                },
-                {"_id": 1}
+                    "window_id": window_id,
+                    "owner": owner,
+                    "status": "processing",
+                    "claimed_at": now,
+                    "lease_until": now + timedelta(minutes=2),
+                }},
+                upsert=True,
             )
-            
-            if existing:
-                return True  # Skip duplicate
-            
-            # Store the summary
+        except Exception as exc:
+            # An unexpired claim produces duplicate-key on the _id upsert. Treat
+            # every uncertain claim-store failure as busy/fail closed.
+            logger.debug("CCE session claim unavailable for %s: %s", window_id, exc)
+            return False
+
+        succeeded = False
+        key = f"{host_id}:{session_id}"
+        try:
+            summary = await self.engine.analyze_session(host_id, session_id, self.window_s)
+            if not summary:
+                return False
+            self._analyzed_sessions[key] = datetime.now(timezone.utc)
             summary["source"] = "cce_worker"
-            await self.db.cli_session_summaries.insert_one(summary)
-            await self.db.events_raw.insert_one({**summary, "_id": None})
-            
-            # Trigger SOAR evaluation for high-risk sessions
+            summary["cce_window_id"] = window_id
+            summary["event_id"] = f"cce-{window_id}"
+            summary["idempotency_key"] = window_id
+
+            if summary.get("machine_likelihood", 0) < 0.3:
+                succeeded = True
+                return True
+
+            # Deterministic upserts prevent duplicate summaries if a worker dies
+            # between persistence and marking the claim complete.
+            await self.db.cli_session_summaries.update_one(
+                {"cce_window_id": window_id},
+                {"$setOnInsert": summary},
+                upsert=True,
+            )
+            await self.db.events_raw.update_one(
+                {"event_id": summary["event_id"]},
+                {"$setOnInsert": dict(summary)},
+                upsert=True,
+            )
             if summary.get("machine_likelihood", 0) >= 0.6:
                 await self._trigger_soar(summary)
-            
             logger.info(
-                f"CCE Summary stored: {host_id}/{session_id} - "
-                f"ML:{summary.get('machine_likelihood', 0):.2f} "
-                f"Intents:{summary.get('dominant_intents', [])}"
+                "CCE Summary stored: %s/%s - ML:%.2f Intents:%s",
+                host_id, session_id, summary.get("machine_likelihood", 0),
+                summary.get("dominant_intents", []),
             )
-            
+            succeeded = True
             return True
-            
-        except Exception as e:
-            logger.error(f"CCE analysis error for {host_id}/{session_id}: {e}")
+        except Exception as exc:
+            logger.error("CCE analysis error for %s/%s: %s", host_id, session_id, exc)
             return False
+        finally:
+            finished_at = datetime.now(timezone.utc)
+            try:
+                await claim.update_one(
+                    {"_id": window_id, "owner": owner},
+                    {"$set": {
+                        "status": "completed" if succeeded else "retryable",
+                        "completed_at": finished_at if succeeded else None,
+                        "lease_until": finished_at + timedelta(seconds=bucket_seconds) if succeeded else finished_at,
+                    }},
+                )
+            except Exception:
+                logger.exception("Failed to finalize CCE claim %s", window_id)
     
     async def _trigger_soar(self, summary: dict):
         """Trigger SOAR playbook evaluation for a summary"""

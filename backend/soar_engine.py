@@ -1456,6 +1456,25 @@ class SOAREngine:
                         span_id = None
 
                 result = await self._execute_action(step, enriched_event, execution_id=execution.id, db=db)
+                if isinstance(result, dict) and result.get("status") in {"failed", "denied", "error", "unsupported"}:
+                    raise RuntimeError(f"Action returned {result.get('status')}: {result}")
+                if isinstance(result, dict) and result.get("status") in {"queued", "awaiting_approval"}:
+                    step_result["status"] = "queued"
+                    step_result["result"] = result
+                    step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    all_success = False
+                    previous_status = execution.status
+                    execution.status = ExecutionStatus.AWAITING_APPROVAL
+                    execution.state_transition_log.append({
+                        "from_status": previous_status.value,
+                        "to_status": execution.status.value,
+                        "actor": "system:soar-engine",
+                        "reason": "action awaiting governance approval",
+                        "timestamp": step_result["completed_at"],
+                        "metadata": {"step": i + 1, "action": step.action.value},
+                    })
+                    execution.step_results.append(step_result)
+                    break
                 step_result["status"] = "completed"
                 step_result["result"] = result
                 step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
@@ -1538,7 +1557,7 @@ class SOAREngine:
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
             )
-        elif execution.status != ExecutionStatus.FAILED:
+        elif execution.status not in {ExecutionStatus.FAILED, ExecutionStatus.AWAITING_APPROVAL}:
             previous_status = execution.status
             execution.status = ExecutionStatus.PARTIAL
             execution.state_transition_log.append(
@@ -1680,7 +1699,16 @@ class SOAREngine:
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
             
-            # MCP execution succeeded - return the result
+            # Do not turn a failed/denied MCP dispatch into a successful SOAR step.
+            if mcp_result.get("status") in {"failed", "error", "denied"}:
+                return {
+                    "action": action.value,
+                    "status": "failed",
+                    "mcp_tool_id": deception_actions[action],
+                    "mcp_result": mcp_result,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+
             return {
                 "action": action.value,
                 "status": "completed",
@@ -1689,6 +1717,30 @@ class SOAREngine:
                 "timestamp": datetime.now(timezone.utc).isoformat()
             }
         
+        # These action labels previously returned success-shaped data without
+        # invoking an external control. Fail closed until a real adapter is
+        # wired and its result can be verified; never claim simulated effects.
+        unimplemented_response_actions = {
+            PlaybookAction.BLOCK_IP,
+            PlaybookAction.KILL_PROCESS,
+            PlaybookAction.QUARANTINE_FILE,
+            PlaybookAction.SEND_ALERT,
+            PlaybookAction.ISOLATE_ENDPOINT,
+            PlaybookAction.COLLECT_FORENSICS,
+            PlaybookAction.DISABLE_USER,
+            PlaybookAction.SCAN_ENDPOINT,
+            PlaybookAction.UPDATE_FIREWALL,
+            PlaybookAction.CREATE_TICKET,
+        }
+        if action in unimplemented_response_actions:
+            return {
+                "action": action.value,
+                "host_id": host_id,
+                "status": "unsupported",
+                "message": "No verified external action adapter is configured",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+
         result = {
             "action": action.value,
             "host_id": host_id,
@@ -2163,13 +2215,11 @@ class SOAREngine:
         Returns gate result dict with status: "approved", "denied", or "queued".
         """
         if db is None:
-            logger.warning(
-                f"SOAR outbound gate check skipped for {action_type} - no db provided"
-            )
+            logger.error("SOAR outbound gate unavailable for %s: database is missing", action_type)
             return {
-                "status": "approved",
+                "status": "denied",
                 "skipped": True,
-                "reason": "no_db_provided",
+                "message": "Governance database unavailable; high-impact action blocked",
                 "action_type": action_type,
             }
         
@@ -2186,18 +2236,19 @@ class SOAREngine:
                 requires_triune=requires_triune,
             )
         except ImportError as e:
-            logger.warning(f"SOAR outbound gate import failed: {e}")
+            logger.exception("SOAR outbound gate import failed")
             return {
-                "status": "approved", 
+                "status": "denied",
                 "skipped": True,
-                "reason": "import_error",
+                "message": "Governance gate unavailable; high-impact action blocked",
                 "error": str(e),
             }
         except Exception as e:
-            logger.warning(f"SOAR outbound gate check failed for {action_type}: {e}")
+            logger.exception("SOAR outbound gate check failed for %s", action_type)
             return {
-                "status": "approved",
+                "status": "denied",
                 "skipped": True,
+                "message": "Governance gate failed; high-impact action blocked",
                 "reason": str(e),
             }
     
@@ -2237,8 +2288,9 @@ class SOAREngine:
                 }
             )
             
+            nested_status = result.get("status") if isinstance(result, dict) else None
             return {
-                "status": "completed",
+                "status": "failed" if nested_status in {"failed", "denied", "error"} else "completed",
                 "mcp_tool_id": tool_id,
                 "result": result,
             }

@@ -301,39 +301,12 @@ class AutonomousAgentThreatLayer:
         logger.info("AATL Engine initialized")
     
     def _is_trusted_ai_source(self, event: Dict) -> Tuple[bool, str]:
+        """Do not let labels, process names or user-agent strings suppress analysis.
+
+        The current ingestion contract has no cryptographically verified source
+        attestation, so every event stays untrusted until a verifier is added.
         """
-        Check if the event originates from a trusted AI/development tool.
-        
-        Returns:
-            (is_trusted: bool, reason: str)
-        """
-        source = event.get("source", "").lower()
-        process_name = event.get("data", {}).get("process_name", "").lower()
-        parent_process = event.get("data", {}).get("parent_process", "").lower()
-        user_agent = event.get("data", {}).get("user_agent", "").lower()
-        
-        # Check direct process name match
-        for trusted in self.TRUSTED_AI_TOOLS:
-            if trusted in process_name or trusted in parent_process:
-                return True, f"Trusted AI tool: {trusted}"
-        
-        # Check user agent (for API calls)
-        trusted_agents = ["vscode", "copilot", "cursor", "jetbrains", "claude", "anthropic"]
-        for agent in trusted_agents:
-            if agent in user_agent:
-                return True, f"Trusted user agent: {agent}"
-        
-        # Check source patterns
-        for pattern in self.TRUSTED_AI_PATTERNS:
-            if re.match(pattern, source, re.IGNORECASE) or \
-               re.match(pattern, process_name, re.IGNORECASE):
-                return True, f"Matches trusted pattern"
-        
-        # Check if this is our own infrastructure (MCP servers, agents)
-        if any(x in source for x in ["metatron", "seraph", "mcp-server", "unified-agent"]):
-            return True, "Metatron infrastructure"
-        
-        return False, "Unknown source"
+        return False, "No cryptographically verified source attestation"
     
     async def process_cli_event(self, event: Dict) -> Optional[AATLAssessment]:
         """Process a CLI event and update AATL assessment"""
