@@ -1,5 +1,6 @@
 import json
 import os
+import hashlib
 from pathlib import Path
 from typing import Any, Dict
 
@@ -47,8 +48,20 @@ def load_mitre_catalog_totals() -> Dict[str, Any]:
         os.environ.get("MITRE_ROADMAP_TARGET_TECHNIQUE_TOTAL", str(enterprise_total)) or enterprise_total
     )
 
+    try:
+        source_digest = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+    except OSError:
+        source_digest = None
+    release_id = os.environ.get("MITRE_ATTACK_RELEASE", "").strip() or None
+    expected_digest = os.environ.get("MITRE_ATTACK_BUNDLE_SHA256", "").strip().lower() or None
+    digest_valid = bool(source_digest and expected_digest and source_digest == expected_digest)
     return {
         "catalog_path": str(catalog_path),
+        "source_sha256": source_digest,
+        "attack_release": release_id,
+        "release_pinned": bool(release_id and digest_valid),
+        "expected_source_sha256": expected_digest,
+        "source_digest_valid": digest_valid,
         "enterprise_technique_total": enterprise_total,
         "enterprise_parent_total": parent_total,
         "roadmap_target_total": roadmap_total,

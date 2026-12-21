@@ -767,9 +767,12 @@ async def _queue_for_scanning(entry_id: str):
     if not entry:
         return
     
-    # Update stage
-    advance_pipeline_stage(entry_id, "scanning", reason="Queued for automated scanning")
-    logger.info(f"Quarantine pipeline: {entry_id} queued for scanning")
+    # This codebase has no scanner worker wired to this queue. Do not advance
+    # the record as if a scan had started; expose an explicit unavailable state.
+    entry.metadata["scan_status"] = "unavailable"
+    entry.metadata["scan_error"] = "No automated scanner worker is configured"
+    _update_entry(entry_id, entry)
+    logger.warning("Quarantine pipeline: scan requested for %s but no scanner worker is configured", entry_id)
 
 async def _queue_for_sandbox(entry_id: str):
     """Queue entry for sandbox detonation"""
@@ -779,10 +782,12 @@ async def _queue_for_sandbox(entry_id: str):
     if not entry:
         return
     
-    # Will be processed when scanning is complete
-    entry.metadata["sandbox_requested"] = True
+    # A metadata flag is not a detonation job. No sandbox worker is connected
+    # here, so retain an explicit unavailable state rather than claiming queueing.
+    entry.metadata["sandbox_status"] = "unavailable"
+    entry.metadata["sandbox_error"] = "No automated sandbox worker is configured"
     _update_entry(entry_id, entry)
-    logger.info(f"Quarantine pipeline: {entry_id} sandbox analysis requested")
+    logger.warning("Quarantine pipeline: sandbox requested for %s but no worker is configured", entry_id)
 
 def advance_pipeline_stage(
     entry_id: str,

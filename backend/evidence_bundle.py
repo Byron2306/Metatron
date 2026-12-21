@@ -31,6 +31,7 @@ Promotion ladder (canonical):
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -311,6 +312,14 @@ def certify_tvr_record(record: Dict[str, Any]) -> str:
     quality   = record.get("quality") or {}
     analytic  = record.get("analytic_evidence") or {}
     story     = (record.get("correlation") or {}).get("story_assessment") or {}
+    try:
+        from backend.services.runtime_environment import is_production_like
+        production_like = is_production_like()
+    except Exception:
+        production_like = os.environ.get("ENVIRONMENT", "").lower() in {"prod", "production"}
+    attack_dataset = record.get("attack_dataset") or {}
+    if production_like and not attack_dataset.get("release_pinned"):
+        return "S2"
 
     has_execution      = bool(execution.get("real_execution"))
     inheritance        = str(execution.get("evidence_inheritance") or quality.get("evidence_inheritance") or "none")
@@ -2266,8 +2275,26 @@ class EvidenceBundleManager:
                 "sha256": sha256_of(json.dumps(best_run, sort_keys=True, default=str)),
             })
 
+        # Bind validation to the exact ATT&CK catalog bytes and configured release.
+        try:
+            from backend.mitre_catalog import load_mitre_catalog_totals
+            attack_catalog = load_mitre_catalog_totals()
+        except Exception:
+            try:
+                from mitre_catalog import load_mitre_catalog_totals
+                attack_catalog = load_mitre_catalog_totals()
+            except Exception:
+                attack_catalog = {"attack_release": None, "source_sha256": None, "release_pinned": False}
+
         # Build the full TVR
         record: Dict[str, Any] = {
+            "attack_dataset": {
+                "release": attack_catalog.get("attack_release"),
+                "catalog_sha256": attack_catalog.get("source_sha256"),
+                "expected_sha256": attack_catalog.get("expected_source_sha256"),
+                "digest_valid": attack_catalog.get("source_digest_valid", False),
+                "release_pinned": attack_catalog.get("release_pinned", False),
+            },
             "record_type": "technique_validation_record",
             "schema_version": SCHEMA_VERSION,
             "validation_id": f"TVR-{technique_id}-{date_str}-{effective_repeated_runs:03d}",
@@ -2529,6 +2556,14 @@ class EvidenceBundleManager:
         analytics/, verdict, hashes, and full tvr.json.
         Returns the TVR directory path.
         """
+        signing_key = os.environ.get("TVR_SIGNING_KEY", "")
+        try:
+            from backend.services.runtime_environment import is_production_like
+            production_like = is_production_like()
+        except Exception:
+            production_like = os.environ.get("ENVIRONMENT", "").lower() in {"prod", "production"}
+        if production_like and len(signing_key) < 32:
+            raise RuntimeError("TVR_SIGNING_KEY (>=32 chars) required for production evidence signing")
         validation_id = str(record.get("validation_id") or f"TVR-{technique_id}-unknown")
         tvr_dir = self.techniques_dir / technique_id / validation_id
         tvr_dir.mkdir(parents=True, exist_ok=True)
@@ -2640,26 +2675,71 @@ class EvidenceBundleManager:
             json.dumps(verdict, indent=2), encoding="utf-8"
         )
 
-        # --- hashes.json (all files except hashes.json itself) ---
-        hashes: Dict[str, str] = {}
-        for fpath in sorted(tvr_dir.rglob("*")):
-            if fpath.is_file() and fpath.name != "hashes.json":
-                rel = str(fpath.relative_to(tvr_dir))
-                hashes[rel] = sha256_of_file(fpath)
-        (tvr_dir / "hashes.json").write_text(
-            json.dumps(hashes, indent=2), encoding="utf-8"
-        )
-
         # --- tvr.json (full canonical record) ---
         (tvr_dir / "tvr.json").write_text(
-            json.dumps(record, indent=2, default=str), encoding="utf-8"
+            json.dumps(record, indent=2, sort_keys=True, default=str), encoding="utf-8"
         )
 
+        # Hash the complete TVR payload, then sign its deterministic Merkle-like
+        # root. The HMAC key must be stored outside the evidence directory.
+        hashes: Dict[str, str] = {}
+        for fpath in sorted(tvr_dir.rglob("*")):
+            if fpath.is_file() and fpath.name not in {"hashes.json", "signature.json"}:
+                rel = str(fpath.relative_to(tvr_dir))
+                hashes[rel] = sha256_of_file(fpath)
+        hashes_doc = json.dumps(hashes, sort_keys=True, separators=(",", ":"))
+        root_digest = hashlib.sha256(hashes_doc.encode("utf-8")).hexdigest()
+        (tvr_dir / "hashes.json").write_text(
+            json.dumps({"files": hashes, "root_sha256": root_digest}, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        signed = len(signing_key) >= 32
+        signature = hmac.new(signing_key.encode(), root_digest.encode(), hashlib.sha256).hexdigest() if signed else None
+        (tvr_dir / "signature.json").write_text(
+            json.dumps({
+                "algorithm": "HMAC-SHA256" if signed else "UNSIGNED-DEV",
+                "key_id": os.environ.get("TVR_SIGNING_KEY_ID", "local") if signed else None,
+                "root_sha256": root_digest,
+                "signature": signature,
+                "signed": signed,
+                "signed_at": datetime.now(timezone.utc).isoformat(),
+            }, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
         return tvr_dir
 
     # ------------------------------------------------------------------ #
     #  TVR retrieval                                                       #
     # ------------------------------------------------------------------ #
+
+    def verify_tvr_bundle(self, tvr_dir: Path) -> Dict[str, Any]:
+        """Verify per-file hashes and the signed root for a TVR directory."""
+        try:
+            hashes_doc = json.loads((tvr_dir / "hashes.json").read_text(encoding="utf-8"))
+            signature_doc = json.loads((tvr_dir / "signature.json").read_text(encoding="utf-8"))
+            files = hashes_doc.get("files") or {}
+            if not isinstance(files, dict) or not files:
+                return {"valid": False, "reason": "hash_manifest_missing"}
+            for relative, expected in files.items():
+                path = (tvr_dir / relative).resolve()
+                if tvr_dir.resolve() not in path.parents or not path.is_file():
+                    return {"valid": False, "reason": "invalid_manifest_path"}
+                if sha256_of_file(path) != expected:
+                    return {"valid": False, "reason": f"file_hash_mismatch:{relative}"}
+            canonical = json.dumps(files, sort_keys=True, separators=(",", ":"))
+            root = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if root != hashes_doc.get("root_sha256") or root != signature_doc.get("root_sha256"):
+                return {"valid": False, "reason": "evidence_root_mismatch"}
+            key = os.environ.get("TVR_SIGNING_KEY", "")
+            if not signature_doc.get("signed"):
+                return {"valid": False, "reason": "unsigned_evidence", "root_sha256": root}
+            if len(key) < 32:
+                return {"valid": False, "reason": "verification_key_unavailable", "root_sha256": root}
+            expected_signature = hmac.new(key.encode(), root.encode(), hashlib.sha256).hexdigest()
+            valid = hmac.compare_digest(expected_signature, str(signature_doc.get("signature") or ""))
+            return {"valid": valid, "reason": "verified" if valid else "signature_mismatch", "root_sha256": root}
+        except Exception as exc:
+            return {"valid": False, "reason": f"verification_error:{type(exc).__name__}"}
 
     def load_latest_tvr(self, technique_id: str) -> Optional[Dict[str, Any]]:
         """Load the most recent tvr.json for a technique (sorted by mtime, newest first)."""
@@ -2675,7 +2755,22 @@ class EvidenceBundleManager:
             tvr_file = tvr_dir / "tvr.json"
             if tvr_file.exists():
                 try:
-                    return json.loads(tvr_file.read_text(encoding="utf-8"))
+                    record = json.loads(tvr_file.read_text(encoding="utf-8"))
+                    signature_file = tvr_dir / "signature.json"
+                    try:
+                        from backend.services.runtime_environment import is_production_like
+                        production_like = is_production_like()
+                    except Exception:
+                        production_like = os.environ.get("ENVIRONMENT", "").lower() in {"prod", "production"}
+                    integrity = self.verify_tvr_bundle(tvr_dir) if signature_file.exists() else {
+                        "valid": False, "reason": "unsigned_legacy_bundle"
+                    }
+                    if production_like and not integrity.get("valid"):
+                        continue
+                    if signature_file.exists() and json.loads(signature_file.read_text()).get("signed") and not integrity.get("valid"):
+                        continue
+                    record["evidence_integrity"] = integrity
+                    return record
                 except Exception:
                     continue
         return None

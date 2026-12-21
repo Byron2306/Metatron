@@ -38,6 +38,7 @@ class EntityType(str, Enum):
 class WorldEntity(BaseModel):
     id: str
     type: EntityType
+    tenant_id: str = "global"
     attributes: Dict[str, Any] = Field(default_factory=dict)
     first_seen: datetime = Field(default_factory=datetime.utcnow)
     last_seen: datetime = Field(default_factory=datetime.utcnow)
@@ -47,6 +48,11 @@ class WorldEdge(BaseModel):
     source: str
     target: str
     relation: str
+    tenant_id: str = "global"
+    evidence_refs: List[str] = Field(default_factory=list)
+    evidence_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    evidence_verified: bool = False
+    provenance_source: Optional[str] = None
     created: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -458,6 +464,72 @@ class WorldModelService:
                         visited.add(nid)
                         frontier.append((nid, depth + 1))
         return {"nodes": list(nodes.values()), "edges": edges_out}
+
+    async def compute_graph_risk_snapshot(
+        self,
+        *,
+        tenant_id: str,
+        seed_ids: Optional[List[str]] = None,
+        max_depth: int = 4,
+    ) -> Dict[str, Any]:
+        """Compute advisory graph risk only from tenant-scoped verified edges.
+
+        Unverified/inferred relationships remain available for analyst views but do
+        not contribute to trust-collapse blast radius or crown-jewel distance.
+        """
+        if not tenant_id or not isinstance(tenant_id, str):
+            raise ValueError("tenant_id is required")
+        if not 1 <= int(max_depth) <= 8:
+            raise ValueError("max_depth must be between 1 and 8")
+        if self.entities is None or self.edges is None:
+            return {"status": "unavailable", "tenant_id": tenant_id, "reason": "database_unconfigured"}
+
+        entity_docs = await self.entities.find({"tenant_id": tenant_id}, {"_id": 0}).to_list(10000)
+        edge_docs = await self.edges.find(
+            {"tenant_id": tenant_id, "evidence_verified": True, "evidence_refs": {"$exists": True, "$ne": []}},
+            {"_id": 0},
+        ).to_list(50000)
+        nodes = {}
+        for doc in entity_docs:
+            attrs = doc.get("attributes") or {}
+            nodes[str(doc["id"])] = {
+                **attrs,
+                "tenant_id": tenant_id,
+                "criticality": attrs.get("criticality", attrs.get("asset_criticality")),
+                "crown_jewel": bool(attrs.get("crown_jewel")),
+            }
+        edges = []
+        for doc in edge_docs:
+            src, dst = str(doc.get("source", "")), str(doc.get("target", ""))
+            if src not in nodes or dst not in nodes:
+                continue
+            edges.append({"source": src, "target": dst, "relation": doc.get("relation"),
+                          "evidence_refs": doc.get("evidence_refs"),
+                          "confidence": doc.get("evidence_confidence"),
+                          "provenance_source": doc.get("provenance_source")})
+        graph = {"nodes": nodes, "edges": edges}
+        from backend.ml.graph_risk import compute_centrality, crown_jewel_distance, propagate_trust_collapse
+        seeds = [str(s) for s in (seed_ids or []) if str(s) in nodes][:100]
+        if not seeds:
+            seeds = sorted(nodes)[:min(3, len(nodes))]
+        distances = {seed: crown_jewel_distance(graph, seed) for seed in seeds}
+        blast = sorted({node for seed in seeds for node in propagate_trust_collapse(graph, seed, max_depth=max_depth)})
+        canonical = json.dumps({"tenant_id": tenant_id, "nodes": nodes, "edges": edges}, sort_keys=True, default=str)
+        return {
+            "status": "computed",
+            "tenant_id": tenant_id,
+            "advisory_only": True,
+            "evidence_edge_count": len(edges),
+            "unverified_edges_excluded": True,
+            "node_count": len(nodes),
+            "seeds": seeds,
+            "crown_jewel_distances": distances,
+            "degree_centrality": compute_centrality(graph),
+            "trust_collapse_reachable": blast,
+            "evidence_refs": sorted({str(ref) for edge in edges for ref in edge.get("evidence_refs", [])}),
+            "snapshot_sha256": hashlib.sha256(canonical.encode()).hexdigest(),
+            "max_depth": max_depth,
+        }
 
     async def compute_graph_metrics(self, seed_ids: Optional[List[str]] = None, max_depth: int = 3) -> Dict[str, Any]:
         """Compute simple graph metrics useful for reasoning and UI.

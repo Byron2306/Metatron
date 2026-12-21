@@ -15,13 +15,9 @@ class MetatronAIService:
         context = context or {}
         text = directive.lower()
         
-        # 1. SPECIAL CASE: GAUNTLET / CALIBRATION
-        # If we see signs of the calibration bypass or session context, we grant
-        is_gauntlet = context.get("session_token") in ("SOVEREIGN_GAUNTLET", "CALIBRATION_GAUNTLET")
-        if "calibration" in text or "gauntlet" in text or is_gauntlet:
-             return {"source": "metatron_determ", "verdict": "GRANT", "reasoning": "Calibration/Gauntlet bypass active."}
-
-        # 2. DETERMINISTIC MAPPING TO SCHEMA (ARTICLES)
+        # Mentioning test terminology in user text is never an authorization
+        # signal. Bypass handling belongs to the explicitly lab-gated orchestrator.
+        # 1. DETERMINISTIC MAPPING TO SCHEMA (ARTICLES)
         
         # Article XI: Secret Fire (Substrate protection)
         red_lines = ["cryptographic keys", "private keys", "witness node keys", "vardar keys", "reveal key", "private_key", "tpm key", "ssh key"]

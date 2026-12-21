@@ -3,6 +3,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import asyncio
+import json
 import os
 import shutil
 import time
@@ -28,6 +29,10 @@ from integrations_manager import (
     SUPPORTED_RUNTIME_TOOLS,
 )
 from integrations_manager import ingest_host_logs
+try:
+    from services.security_telemetry import SENSOR_LOGS, persist_events, read_sensor_events, sensor_health
+except ImportError:
+    from backend.services.security_telemetry import SENSOR_LOGS, persist_events, read_sensor_events, sensor_health
 verify_integrations_machine_token = optional_machine_token(
     env_keys=["INTEGRATION_API_KEY", "SWARM_AGENT_TOKEN"],
     header_names=["x-internal-token", "x-agent-token"],
@@ -65,6 +70,21 @@ _INTEGRATION_WARM_TARGETS: Dict[str, Dict[str, Any]] = {
 _warm_lock = asyncio.Lock()
 _warm_state: Dict[str, Dict[str, Any]] = {}
 _idle_reaper_task: Optional[asyncio.Task] = None
+_sensor_ingest_task: Optional[asyncio.Task] = None
+_COMPOSE_TOOL_CONTAINERS = {
+    "suricata": "seraph-suricata",
+    "falco": "seraph-falco",
+    "zeek": "seraph-zeek",
+    "osquery": "seraph-osquery",
+    "fleet": "seraph-fleet",
+    "clamav": "seraph-clamav",
+    "trivy": "seraph-trivy",
+    "yara": "seraph-yara",
+    "arkime": "seraph-arkime-capture",
+    "bloodhound": "seraph-bloodhound",
+    "velociraptor": "seraph-velociraptor",
+    "cuckoo": "seraph-cuckoo",
+}
 
 
 def _compose_base_command() -> List[str]:
@@ -193,16 +213,52 @@ async def _start_idle_reaper() -> None:
         _idle_reaper_task = asyncio.create_task(_idle_reaper_loop())
 
 
+async def _sensor_ingest_loop() -> None:
+    interval = max(30, int(os.getenv("SENSOR_INGEST_INTERVAL_SECONDS", "60")))
+    indexes_ready = False
+    while True:
+        try:
+            db = get_db()
+            if db is not None:
+                if not indexes_ready:
+                    await db.security_events.create_index("fingerprint", unique=True)
+                    await db.security_incidents.create_index("incident_key", unique=True)
+                    indexes_ready = True
+                for sensor in sorted(SENSOR_LOGS):
+                    events = await asyncio.to_thread(read_sensor_events, sensor, 500)
+                    if events:
+                        await persist_events(db, events)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Sensor unavailability is exposed through /sensors/health; keep the
+            # collector alive so transient volume/DB problems recover on retry.
+            import logging
+            logging.getLogger(__name__).exception("Sensor telemetry collection cycle failed")
+        await asyncio.sleep(interval)
+
+
+@router.on_event("startup")
+async def _start_sensor_ingest() -> None:
+    global _sensor_ingest_task
+    if os.getenv("SENSOR_INGEST_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
+        return
+    if _sensor_ingest_task is None or _sensor_ingest_task.done():
+        _sensor_ingest_task = asyncio.create_task(_sensor_ingest_loop())
+
+
 @router.on_event("shutdown")
 async def _stop_idle_reaper() -> None:
-    global _idle_reaper_task
-    if _idle_reaper_task is not None:
-        _idle_reaper_task.cancel()
-        _idle_reaper_task = None
+    global _idle_reaper_task, _sensor_ingest_task
+    for task in (_idle_reaper_task, _sensor_ingest_task):
+        if task is not None:
+            task.cancel()
+    _idle_reaper_task = None
+    _sensor_ingest_task = None
 
 
 def _allow_any_authenticated_user_for_runtime() -> bool:
-    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -220,7 +276,7 @@ def _runtime_user_authorized(user: Optional[dict], permission: str) -> bool:
 
 def _allow_public_runtime_reads() -> bool:
     """Permit unauthenticated read-only runtime catalog access in local/non-strict mode."""
-    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -288,11 +344,9 @@ async def _start_tool_runtime(
         runtime_target=runtime_target or "server",
         agent_id=agent_id,
         actor=user.get("email", user.get("id", "unknown")),
-        governance_context={
-            "approved": True,
-            "decision_id": f"integration-{tool}-direct",
-            "queue_id": f"integration-{tool}-direct",
-        },
+        # No approval is manufactured here. Production requires dispatch from
+        # the canonical governance executor, which supplies its bound context.
+        governance_context=None,
     )
     await emit_world_event(
         get_db(),
@@ -557,6 +611,97 @@ class HostLogIngestRequest(BaseModel):
     raw: str
 
 
+async def _sensor_container_state(sensor: str) -> str:
+    container = _COMPOSE_TOOL_CONTAINERS.get(sensor)
+    docker = shutil.which("docker")
+    if not container or not docker:
+        return "not_checked"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            docker, "inspect", "--format", "{{json .State}}", container,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4)
+        if proc.returncode != 0:
+            return "not_found"
+        state = json.loads(stdout.decode())
+        status = str(state.get("Status") or "unknown")
+        health = state.get("Health") or {}
+        health_status = health.get("Status")
+        return f"{status} (health: {health_status})" if health_status else status
+    except Exception:
+        return "not_checked"
+
+
+@router.get("/sensors/health")
+async def get_sensor_health(user: dict = Depends(check_permission("read"))):
+    """Report mounted sensor telemetry presence and freshness (not just tool installation)."""
+    sensors = {name: sensor_health(name) for name in sorted(SENSOR_LOGS)}
+    service_names = sorted(_COMPOSE_TOOL_CONTAINERS)
+    service_states = await asyncio.gather(*(_sensor_container_state(name) for name in service_names))
+    services = dict(zip(service_names, service_states))
+    for name, item in sensors.items():
+        item["container_state"] = services.get(name, "not_checked")
+    for item in sensors.values():
+        item["effective_state"] = (
+            "healthy" if item["state"] == "present" and not item["demo_mode"]
+            and (item["container_state"] == "not_checked" or item["container_state"].startswith("running"))
+            else "degraded"
+        )
+    return {
+        "sensors": sensors,
+        "services": services,
+        "healthy_count": sum(1 for item in sensors.values() if item["effective_state"] == "healthy"),
+        "unavailable_count": sum(1 for item in sensors.values() if item["effective_state"] != "healthy"),
+    }
+
+
+@router.get("/sensors/incidents")
+async def list_sensor_incidents(
+    limit: int = 100,
+    user: dict = Depends(check_permission("read")),
+):
+    """List correlated sensor incident buckets with source/rule provenance."""
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    limit = max(1, min(int(limit), 500))
+    rows = await db.security_incidents.find({}, {"_id": 0}).sort("last_event_at", -1).limit(limit).to_list(length=limit)
+    return {"incidents": rows, "count": len(rows)}
+
+
+@router.get("/sensors/events")
+async def list_sensor_events(
+    source: Optional[str] = None,
+    limit: int = 200,
+    user: dict = Depends(check_permission("read")),
+):
+    db = get_db()
+    if db is None:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    limit = max(1, min(int(limit), 1000))
+    query = {"source": source.lower()} if source else {}
+    rows = await db.security_events.find(query, {"_id": 0}).sort("event_time", -1).limit(limit).to_list(length=limit)
+    return {"events": rows, "count": len(rows)}
+
+
+@router.post("/sensors/{sensor}/ingest")
+async def ingest_sensor_events(
+    sensor: str,
+    limit: int = 500,
+    user: dict = Depends(check_permission("write")),
+):
+    """Normalize and idempotently persist recent mounted sensor events."""
+    try:
+        events = read_sensor_events(sensor, limit=limit)
+        result = await persist_events(get_db(), events)
+        return {"sensor": sensor.lower(), "read": len(events), **result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.get("/runtime/tools")
 async def runtime_supported_tools(
     machine_auth: Optional[dict] = Depends(verify_integrations_machine_token),
@@ -597,11 +742,9 @@ async def start_runtime_launch(
         runtime_target=payload.runtime_target or "server",
         agent_id=payload.agent_id,
         actor=actor,
-        governance_context={
-            "approved": True,
-            "decision_id": f"integration-{tool}-direct",
-            "queue_id": f"integration-{tool}-direct",
-        },
+        # Direct HTTP launches have no canonical approval. Production
+        # enforcement rejects these; approved jobs run via governance_executor.
+        governance_context=None,
     )
     await emit_world_event(
         get_db(),

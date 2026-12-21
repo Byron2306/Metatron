@@ -9,7 +9,7 @@ Event Types:
 - cli.session_summary: Computed cognition summary over time window
 - deception.hit: Honey token / decoy interaction
 """
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ import logging
 import uuid
 
 from routers.dependencies import get_current_user, get_db
+from backend.services.sensor_auth import verify_sensor_request
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/cli", tags=["CLI Events"])
@@ -146,13 +147,15 @@ class DeceptionHitEvent(BaseModel):
 async def ingest_cli_command(
     event: CLICommandEvent,
     background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user)
+    request: Request,
 ):
     """
     Ingest a raw CLI command event from an agent.
     Stores in MongoDB and triggers background cognition processing.
     """
     db = get_db()
+    payload = event.model_dump() if hasattr(event, "model_dump") else event.dict()
+    await verify_sensor_request(request, db, expected_sensor_id=event.host_id, payload=payload)
     
     event_doc = {
         "event_id": str(uuid.uuid4()),
@@ -168,7 +171,7 @@ async def ingest_cli_command(
         "exit_code": event.exit_code,
         "duration_ms": event.duration_ms,
         "ingested_at": datetime.now(timezone.utc).isoformat(),
-        "ingested_by": current_user.get("email", "system")
+        "ingested_by": f"sensor:{event.host_id}"
     }
     
     await db.cli_commands.insert_one(event_doc)

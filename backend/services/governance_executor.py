@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, Optional, List, Tuple
 
 from backend.services.governed_dispatch import GovernedDispatchService
@@ -1692,16 +1693,26 @@ class GovernanceExecutorService:
             execution = await soar_engine.execute_playbook(playbook_id, event)
             execution_payload = execution.to_dict() if hasattr(execution, "to_dict") else _model_dump(execution)
             execution_id = execution_payload.get("id") or execution_payload.get("execution_id")
+            playbook_status = str(execution_payload.get("status") or "unknown").lower()
+            if playbook_status == "awaiting_approval":
+                persisted_status = "awaiting_approval"
+            elif playbook_status in {"failed", "partial", "escalated"}:
+                persisted_status = playbook_status
+            elif playbook_status == "completed":
+                persisted_status = "executed"
+            else:
+                # An unrecognized/missing status is not proof of execution.
+                persisted_status = "unverified"
 
             await self.db.triune_outbound_queue.update_one(
                 {"queue_id": related_queue_id},
                 {
                     "$set": {
-                        "status": "released_to_execution",
-                        "execution_status": "executed",
-                        "released_to_execution": True,
+                        "status": persisted_status,
+                        "execution_status": persisted_status,
+                        "released_to_execution": persisted_status not in {"awaiting_approval", "unverified"},
                         "released_at": now,
-                        "executed_at": now,
+                        "executed_at": now if persisted_status == "executed" else None,
                         "execution_result": {
                             "operation": operation,
                             "playbook_id": playbook_id,
@@ -1716,8 +1727,8 @@ class GovernanceExecutorService:
                 {"decision_id": decision_id},
                 {
                     "$set": {
-                        "execution_status": "executed",
-                        "executed_at": now,
+                        "execution_status": persisted_status,
+                        "executed_at": now if persisted_status == "executed" else None,
                         "execution_result": {
                             "operation": operation,
                             "playbook_id": playbook_id,
@@ -1733,7 +1744,7 @@ class GovernanceExecutorService:
                 decision_id=decision_id,
                 queue_id=related_queue_id,
                 action_type="response_execution",
-                outcome="executed",
+                outcome=persisted_status,
                 actor=actor,
                 command_id=playbook_id,
                 command_type=operation,
@@ -1746,7 +1757,7 @@ class GovernanceExecutorService:
                 decision_id=decision_id,
                 queue_id=related_queue_id,
                 action_type="response_execution",
-                outcome="executed",
+                outcome=persisted_status,
                 command_id=playbook_id,
                 command_type=operation,
                 execution_id=str(execution_id or playbook_id),
@@ -1754,7 +1765,7 @@ class GovernanceExecutorService:
                 polyphonic_context=polyphonic_context if isinstance(polyphonic_context, dict) else None,
             )
             return {
-                "outcome": "executed",
+                "outcome": persisted_status,
                 "operation": operation,
                 "playbook_id": playbook_id,
                 "execution_id": execution_id,
@@ -1845,7 +1856,36 @@ class GovernanceExecutorService:
     async def _execute_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
         decision_id = decision.get("decision_id")
         related_queue_id = decision.get("related_queue_id")
-        now = _iso_now()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_id = uuid.uuid4().hex
+        # Claim execution atomically. This is the cross-worker idempotency gate;
+        # crashes leave a bounded lease that can be reclaimed after expiry.
+        claim = await self.db.triune_decisions.update_one(
+            {
+                "decision_id": decision_id,
+                "status": "approved",
+                "$or": [
+                    {"execution_lease_until": {"$exists": False}},
+                    {"execution_lease_until": {"$lte": now}},
+                ],
+                "$and": [{
+                    "$or": [
+                        {"execution_status": {"$exists": False}},
+                        {"execution_status": {"$nin": ["executing", "executed", "skipped", "failed"]}},
+                        {"execution_lease_until": {"$lte": now}},
+                    ]
+                }],
+            },
+            {"$set": {
+                "execution_status": "executing",
+                "execution_lease_id": lease_id,
+                "execution_lease_until": (now_dt + timedelta(hours=1)).isoformat(),
+                "execution_started_at": now,
+            }},
+        )
+        if not getattr(claim, "modified_count", 0):
+            return {"outcome": "skipped", "reason": "execution_claim_unavailable"}
 
         queue_doc = await self.db.triune_outbound_queue.find_one(
             {"queue_id": related_queue_id},

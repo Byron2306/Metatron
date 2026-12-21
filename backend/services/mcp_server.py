@@ -1631,6 +1631,41 @@ class MCPServer:
         
         tool = self.tools[tool_id]
         payload = message.payload
+
+        # Signed transport authenticates the message envelope, not authorization
+        # for a side effect. Require a capability bound to source, tool and target.
+        from backend.services.token_broker import token_broker
+        token_id = payload.get("token_id")
+        capability = token_broker.active_tokens.get(token_id) if token_id else None
+        if not capability or capability.tool_id != tool_id or capability.principal != message.source:
+            return self._error_response(message, "No active capability bound to this principal and tool")
+        if capability.audience != "tool_gateway" or capability.action not in {tool_id, f"execute:{tool_id}"}:
+            return self._error_response(message, "Capability audience or action mismatch")
+        params = payload.get("params", {})
+        if not isinstance(params, dict):
+            return self._error_response(message, "Tool parameters must be an object")
+        target = next((
+            str(params[key]) for key in ("target", "host", "agent_id", "ip", "pid", "file_path")
+            if params.get(key) is not None
+        ), None)
+        if target is None:
+            if "*" not in capability.targets:
+                return self._error_response(message, "Capability requires a target-bound request")
+            target = "*"
+        valid, validation_message = token_broker.validate_token(
+            token_id=token_id,
+            principal=message.source,
+            principal_identity=capability.principal_identity,
+            action=capability.action,
+            target=target,
+        )
+        if not valid:
+            return self._error_response(message, validation_message)
+
+        # Never trust a payload trust_state for this decision. This protocol path
+        # has no authoritative attestation lookup yet, so fail closed as unknown.
+        if tool.required_trust_state in {"trusted", "degraded"}:
+            return self._error_response(message, "Authoritative attested trust state unavailable")
         
         # Create execution record
         execution = MCPToolExecution(

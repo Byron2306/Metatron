@@ -19,6 +19,7 @@ import json
 import os
 import socket
 import ipaddress
+import re
 from pathlib import Path
 
 
@@ -225,15 +226,19 @@ async def _ensure_unified_alert_state_fields(
 # ============================================================
 
 def _get_agent_secret() -> str:
-    """Get or generate the agent enrollment secret"""
-    secret = os.environ.get('SERAPH_AGENT_SECRET')
-    if not secret:
-        # Generate a secret for development - in production, set SERAPH_AGENT_SECRET
-        secret = 'dev-agent-secret-change-in-production'
-        logger.warning("SERAPH_AGENT_SECRET not set. Using default development secret.")
+    """Load the server-side HMAC secret; never use a public development default."""
+    secret = os.environ.get("SERAPH_AGENT_SECRET", "")
+    if len(secret) >= 32:
+        return secret
+    production_like = os.environ.get("ENVIRONMENT", "").lower() in {"prod", "production", "staging"}
+    if production_like:
+        raise RuntimeError("SERAPH_AGENT_SECRET (>=32 characters) is required in production-like environments")
+    secret = secrets.token_urlsafe(48)
+    logger.warning("SERAPH_AGENT_SECRET absent/weak; using ephemeral development-only key")
     return secret
 
 AGENT_SECRET = _get_agent_secret()
+ENROLLMENT_SECRET = os.environ.get("SERAPH_ENROLLMENT_KEY") or os.environ.get("ENROLLMENT_KEY") or ""
 EDM_DATASET_COLLECTION = "edm_dataset_versions"
 EDM_HITS_COLLECTION = "agent_edm_telemetry"
 EDM_ROLLOUT_COLLECTION = "edm_rollouts"
@@ -300,15 +305,12 @@ def _is_ip_trusted(ip_address: str) -> bool:
 
 
 def _generate_agent_token(agent_id: str) -> str:
-    """Generate an HMAC-based token for agent authentication"""
-    timestamp = str(int(datetime.now(timezone.utc).timestamp()))
-    message = f"{agent_id}:{timestamp}"
-    signature = hmac.new(
-        AGENT_SECRET.encode(),
-        message.encode(),
-        hashlib.sha256
-    ).hexdigest()
-    return f"{timestamp}:{signature}"
+    """Generate a high-entropy opaque agent credential (returned only at enrollment)."""
+    return secrets.token_urlsafe(48)
+
+
+def _agent_token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _infer_public_base_url(request: Request, server_url: Optional[str] = None) -> str:
@@ -440,34 +442,18 @@ def _sync_enrollment_to_email_and_mobile(name: str, email: str, platform: str, d
     return results
 
 
-def _verify_agent_token(agent_id: str, token: str) -> bool:
-    """Verify an agent's authentication token"""
-    try:
-        parts = token.split(':')
-        if len(parts) != 2:
-            return False
-        
-        timestamp, provided_signature = parts
-        # Token expiration: 24 hours
-        token_time = int(timestamp)
-        current_time = int(datetime.now(timezone.utc).timestamp())
-        
-        if current_time - token_time > 86400:  # 24 hours
-            logger.warning(f"Expired token for agent {agent_id}")
-            return False
-        
-        # Verify signature
-        message = f"{agent_id}:{timestamp}"
-        expected_signature = hmac.new(
-            AGENT_SECRET.encode(),
-            message.encode(),
-            hashlib.sha256
-        ).hexdigest()
-        
-        return hmac.compare_digest(provided_signature, expected_signature)
-    except Exception as e:
-        logger.error(f"Token verification failed: {e}")
-        return False
+async def _verify_agent_token(agent_id: str, token: str) -> Optional[Dict[str, Any]]:
+    """Verify a stored, revocable per-agent bearer credential."""
+    if not agent_id or not token or len(token) > 512:
+        return None
+    agent = await db.unified_agents.find_one({"agent_id": agent_id})
+    if not agent:
+        return None
+    expected = str(agent.get("auth_token_sha256") or "")
+    supplied = _agent_token_digest(token)
+    if not expected or not hmac.compare_digest(expected, supplied):
+        return None
+    return agent
 
 
 async def verify_agent_auth(
@@ -476,39 +462,68 @@ async def verify_agent_auth(
     x_agent_token: Optional[str] = Header(None),
     x_enrollment_key: Optional[str] = Header(None)
 ) -> Dict:
-    """Dependency to verify agent authentication"""
+    """Verify an enrolled agent or an explicitly provisioned enrollment key.
+
+    Private-network location is never treated as an identity credential.
+    """
     client_ip = request.client.host if request.client else "unknown"
-    
-    # Check if IP is trusted (allows initial enrollment from private networks)
-    is_trusted_network = _is_ip_trusted(client_ip)
-    
-    # For registration with enrollment key (first-time setup)
     if x_enrollment_key:
-        if hmac.compare_digest(x_enrollment_key, AGENT_SECRET):
-            return {"type": "enrollment", "ip": client_ip, "trusted": is_trusted_network}
+        if len(ENROLLMENT_SECRET) < 32:
+            raise HTTPException(status_code=503, detail="SERAPH_ENROLLMENT_KEY (>=32 characters) is not configured")
+        if hmac.compare_digest(x_enrollment_key, ENROLLMENT_SECRET):
+            return {"type": "enrollment", "ip": client_ip, "trusted": _is_ip_trusted(client_ip)}
         raise HTTPException(status_code=403, detail="Invalid enrollment key")
-    
-    # For ongoing agent authentication
     if x_agent_id and x_agent_token:
-        if _verify_agent_token(x_agent_id, x_agent_token):
-            # Also verify agent is registered
-            agent = await db.unified_agents.find_one({"agent_id": x_agent_id})
-            if agent:
-                return {
-                    "type": "authenticated",
-                    "agent_id": x_agent_id,
-                    "ip": client_ip,
-                    "trusted": is_trusted_network
-                }
-            raise HTTPException(status_code=404, detail="Agent not registered")
-        raise HTTPException(status_code=401, detail="Invalid agent token")
-    
-    # Allow from trusted networks for backwards compatibility (with warning)
-    if is_trusted_network:
-        logger.warning(f"Agent request from {client_ip} without auth - allowed from trusted network")
-        return {"type": "trusted_network", "ip": client_ip, "trusted": True}
-    
+        agent = await _verify_agent_token(x_agent_id, x_agent_token)
+        if agent:
+            return {
+                "type": "authenticated",
+                "agent_id": x_agent_id,
+                "ip": client_ip,
+                "trusted": _is_ip_trusted(client_ip),
+            }
+        raise HTTPException(status_code=401, detail="Invalid agent credential")
     raise HTTPException(status_code=401, detail="Agent authentication required")
+
+
+async def verify_agent_payload_signature(request: Request, agent_id: str) -> None:
+    """Bind agent telemetry to its bearer credential and consume a nonce once."""
+    token = request.headers.get("x-agent-token", "")
+    timestamp = request.headers.get("x-agent-timestamp", "")
+    nonce = request.headers.get("x-agent-nonce", "")
+    signature = request.headers.get("x-agent-signature", "")
+    if not token or not timestamp or not signature or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", nonce):
+        raise HTTPException(status_code=401, detail="Signed telemetry headers required")
+    try:
+        issued = int(timestamp)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid telemetry timestamp")
+    if abs(int(datetime.now(timezone.utc).timestamp()) - issued) > 300:
+        raise HTTPException(status_code=401, detail="Telemetry timestamp outside allowed window")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid telemetry payload")
+    canonical = json.dumps(
+        {"sensor_id": agent_id, "timestamp": timestamp, "nonce": nonce, "payload": payload},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    expected = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="Invalid telemetry signature")
+    nonce_id = hashlib.sha256(f"{agent_id}:{nonce}".encode()).hexdigest()
+    try:
+        collection = db.agent_request_nonces
+        await collection.create_index("expires_at", expireAfterSeconds=0)
+        await collection.insert_one({
+            "_id": nonce_id,
+            "agent_id": agent_id,
+            "expires_at": datetime.now(timezone.utc) + timedelta(minutes=10),
+        })
+    except Exception as exc:
+        if getattr(exc, "code", None) == 11000 or "duplicate key" in str(exc).lower():
+            raise HTTPException(status_code=409, detail="Replayed telemetry request")
+        raise HTTPException(status_code=503, detail="Telemetry replay store unavailable")
 
 
 # ============================================================
@@ -858,7 +873,9 @@ async def register_enrollment_device(
 
     base_url = _infer_public_base_url(request, server_url)
     backend_url = os.environ.get("SERAPH_BACKEND_URL", "").strip().rstrip("/") or base_url
-    enrollment_key = os.environ.get("SERAPH_ENROLLMENT_KEY") or os.environ.get("ENROLLMENT_KEY") or AGENT_SECRET
+    enrollment_key = ENROLLMENT_SECRET
+    if len(enrollment_key) < 32:
+        raise HTTPException(status_code=503, detail="Agent enrollment is unavailable: configure SERAPH_ENROLLMENT_KEY (>=32 characters)")
     encoded_key = urllib.parse.quote(enrollment_key, safe="")
     device_id = f"enroll-{secrets.token_hex(4)}"
     now = datetime.now(timezone.utc).isoformat()
@@ -972,7 +989,11 @@ async def register_agent(
 ):
     """Register a new unified agent (requires enrollment key or trusted network)"""
     
-    # Log authentication method
+    if auth.get("type") == "authenticated" and auth.get("agent_id") != agent.agent_id:
+        raise HTTPException(status_code=403, detail="Authenticated agent cannot register another identity")
+    if auth.get("type") == "enrollment" and len(ENROLLMENT_SECRET) < 32:
+        raise HTTPException(status_code=503, detail="SERAPH_ENROLLMENT_KEY (>=32 characters) is not configured")
+    # Log authentication method (never log enrollment key or agent bearer token).
     logger.info(f"Agent registration attempt: {agent.agent_id} via {auth['type']} from {auth['ip']}")
     
     # Check if already exists
@@ -991,7 +1012,9 @@ async def register_agent(
                 "ip_address": agent.ip_address,
                 "version": agent.version,
                 "capabilities": agent.capabilities,
-                "config": agent.config,
+                "config": agent.config or {},
+                "auth_token_sha256": _agent_token_digest(agent_token),
+                "auth_token_issued_at": datetime.now(timezone.utc).isoformat(),
                 "status": "online",
                 "last_heartbeat": datetime.now(timezone.utc).isoformat(),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1040,6 +1063,8 @@ async def register_agent(
         "version": agent.version,
         "capabilities": agent.capabilities,
         "config": agent.config or {},
+        "auth_token_sha256": _agent_token_digest(agent_token),
+        "auth_token_issued_at": datetime.now(timezone.utc).isoformat(),
         "status": "online",
         "registered_at": datetime.now(timezone.utc).isoformat(),
         "last_heartbeat": datetime.now(timezone.utc).isoformat(),
@@ -1097,6 +1122,9 @@ async def agent_heartbeat(
     # Verify agent_id matches if authenticated
     if auth.get('agent_id') and auth['agent_id'] != agent_id:
         raise HTTPException(status_code=403, detail="Agent ID mismatch")
+    if auth.get("type") != "authenticated":
+        raise HTTPException(status_code=401, detail="Enrolled agent credential required")
+    await verify_agent_payload_signature(request, agent_id)
     
     agent = await db.unified_agents.find_one({"agent_id": agent_id})
     if not agent:
@@ -1222,7 +1250,8 @@ async def list_unified_agents(
     limit = max(1, min(int(limit or 200), 500))
     offset = max(0, int(offset or 0))
 
-    projection = {"_id": 0}
+    # Never expose credential digests, even in full admin views.
+    projection = {"_id": 0, "auth_token_sha256": 0, "auth_token_issued_at": 0}
     if not full:
         projection = {
             "_id": 0,
@@ -1278,7 +1307,10 @@ async def get_unified_agent(
 ):
     """Get details of a specific agent"""
     
-    agent = await db.unified_agents.find_one({"agent_id": agent_id}, {"_id": 0})
+    agent = await db.unified_agents.find_one(
+        {"agent_id": agent_id},
+        {"_id": 0, "auth_token_sha256": 0, "auth_token_issued_at": 0},
+    )
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     
@@ -1370,6 +1402,12 @@ async def rename_agent(
     }
 
 
+DIRECT_ADVISORY_AGENT_COMMANDS = {
+    "scan", "network_scan", "wifi_scan", "bluetooth_scan", "port_scan",
+    "threat_hunt", "collect_forensics", "get_status",
+}
+
+
 @router.post("/agents/{agent_id}/command")
 async def send_agent_command(
     agent_id: str,
@@ -1389,6 +1427,11 @@ async def send_agent_command(
             detail="Missing command type. Provide 'command_type' (preferred) or legacy 'command'."
         )
 
+    if resolved_command_type not in DIRECT_ADVISORY_AGENT_COMMANDS:
+        raise HTTPException(
+            status_code=403,
+            detail="Direct agent commands are limited to read-only diagnostics; remediation requires a separately approved governance execution.",
+        )
     resolved_parameters = command.parameters or command.params or {}
 
     return await _dispatch_agent_command(
@@ -2741,9 +2784,8 @@ async def get_agent_commands(
 ):
     """Get pending commands for an agent (polling endpoint for MCP)"""
     
-    # Verify agent_id matches if authenticated with token
-    if auth.get('agent_id') and auth['agent_id'] != agent_id:
-        raise HTTPException(status_code=403, detail="Agent ID mismatch")
+    if auth.get("type") != "authenticated" or auth.get("agent_id") != agent_id:
+        raise HTTPException(status_code=403, detail="Enrolled agent identity required")
     
     # First check in-memory queue (WebSocket manager)
     queued = agent_ws_manager.get_queued_commands(agent_id)
@@ -2796,9 +2838,8 @@ async def report_command_result(
 ):
     """Receive command execution result from agent"""
     
-    # Verify agent_id matches
-    if auth.get('agent_id') and auth['agent_id'] != agent_id:
-        raise HTTPException(status_code=403, detail="Agent ID mismatch")
+    if auth.get("type") != "authenticated" or auth.get("agent_id") != agent_id:
+        raise HTTPException(status_code=403, detail="Enrolled agent identity required")
     
     command_id = result.get("command_id")
     if not command_id:
@@ -4102,7 +4143,9 @@ async def get_ios_install_instructions(request: Request, server_url: Optional[st
     """Get iOS agent installation instructions (Pythonista or native app)"""
 
     base_url = _infer_public_base_url(request, server_url)
-    enrollment_token = enrollment_key or os.environ.get("SERAPH_ENROLLMENT_KEY") or os.environ.get("ENROLLMENT_KEY") or AGENT_SECRET or ""
+    enrollment_token = enrollment_key or ENROLLMENT_SECRET
+    if len(enrollment_token) < 32:
+        raise HTTPException(status_code=503, detail="SERAPH_ENROLLMENT_KEY (>=32 characters) is not configured")
 
     pythonista_script = f'''# Seraph AI Agent for iOS (Pythonista 3)
 # Pythonista 3 ships with: requests, json, uuid, platform, socket, time, threading,

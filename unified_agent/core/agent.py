@@ -23,6 +23,7 @@ import time
 import socket
 import hashlib
 import hmac
+import secrets
 import logging
 import platform
 import threading
@@ -549,9 +550,26 @@ class AgentConfig:
         return cls()
     
     def save(self, path: str):
-        """Save config to file"""
-        with open(path, 'w') as f:
-            json.dump(asdict(self), f, indent=2)
+        """Atomically save config with user-only permissions (contains credentials)."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(asdict(self), stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            try:
+                target.chmod(0o600)
+            except OSError:
+                pass
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -14685,6 +14703,8 @@ class UnifiedAgent:
         self.running = False
         self.registered = False
         self.last_heartbeat = None
+        self._command_ledger_lock = threading.Lock()
+        self._command_ledger_path = DATA_DIR / "command_ledger.json"
 
         # Local web UI server (started in start())
         self.local_ui_server: Optional[LocalWebUIServer] = None
@@ -15095,8 +15115,26 @@ class UnifiedAgent:
         # Log to SIEM
         self.siem.log_event(event_type, data.get('severity', 'info'), data)
     
+    def _signed_telemetry_headers(self, payload: Dict[str, Any]) -> Dict[str, str]:
+        """Sign telemetry envelope and add a one-use nonce for replay defense."""
+        token = str(self.config.auth_token or "")
+        if not token:
+            raise RuntimeError("Agent must be enrolled before telemetry upload")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(24)
+        envelope = {"sensor_id": self.config.agent_id, "timestamp": timestamp,
+                    "nonce": nonce, "payload": payload}
+        canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        signature = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return {
+            **self._get_auth_headers(),
+            "X-Agent-Timestamp": timestamp,
+            "X-Agent-Nonce": nonce,
+            "X-Agent-Signature": signature,
+        }
+
     def heartbeat(self) -> bool:
-        """Send heartbeat to server"""
+        """Send signed, replay-resistant heartbeat telemetry to server."""
         if not REQUESTS_AVAILABLE or not self.config.server_url:
             return False
         
@@ -15116,26 +15154,27 @@ class UnifiedAgent:
             max_hits_per_heartbeat = 200
             outbound_hits = [item[1] for item in pending_hit_items[:max_hits_per_heartbeat]]
 
+            payload = {
+                "agent_id": self.config.agent_id,
+                "node_id": self.config.agent_id,
+                "executable_path": exe_path,
+                "workload_hash": exe_hash,
+                "status": "online",
+                "cpu_usage": self.telemetry.cpu_usage,
+                "memory_usage": self.telemetry.memory_usage,
+                "disk_usage": self.telemetry.disk_usage,
+                "threat_count": len(self.threat_history),
+                "network_connections": len(self.telemetry.connections),
+                "is_admin": self._is_admin,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "telemetry": asdict(self.telemetry),
+                "edm_hits": outbound_hits,
+                "local_ui_url": self._local_ui_url,
+            }
             response = requests.post(
                 f"{self.config.server_url}/api/unified/agents/{self.config.agent_id}/heartbeat",
-                headers=self._get_auth_headers(),
-                json={
-                    "agent_id": self.config.agent_id,
-                    "node_id": self.config.agent_id,
-                    "executable_path": exe_path,
-                    "workload_hash": exe_hash,
-                    "status": "online",
-                    "cpu_usage": self.telemetry.cpu_usage,
-                    "memory_usage": self.telemetry.memory_usage,
-                    "disk_usage": self.telemetry.disk_usage,
-                    "threat_count": len(self.threat_history),
-                    "network_connections": len(self.telemetry.connections),
-                    "is_admin": self._is_admin,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "telemetry": asdict(self.telemetry),
-                    "edm_hits": outbound_hits,
-                    "local_ui_url": self._local_ui_url,
-                },
+                headers=self._signed_telemetry_headers(payload),
+                json=payload,
                 timeout=10
             )
             
@@ -15253,10 +15292,51 @@ class UnifiedAgent:
         
         return []
     
+    def _claim_command_once(self, command_id: str) -> bool:
+        """Persist a command claim before side effects (at-most-once execution)."""
+        if not command_id or len(command_id) > 256:
+            return False
+        with self._command_ledger_lock:
+            try:
+                ledger_path = self._command_ledger_path
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    ledger = {"claimed": []}
+                claimed = list(ledger.get("claimed") or [])
+                if command_id in claimed:
+                    return False
+                claimed.append(command_id)
+                temporary = ledger_path.with_suffix(".json.tmp")
+                fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump({"claimed": claimed[-10000:]}, stream, separators=(",", ":"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, ledger_path)
+                try:
+                    ledger_path.chmod(0o600)
+                except OSError:
+                    pass
+                return True
+            except Exception:
+                # Do not execute commands if the local replay ledger cannot be persisted.
+                logger.exception("Cannot persist command replay claim")
+                return False
+
     def execute_command(self, command: Dict) -> Dict:
-        """Execute a server-sent command and return result"""
+        """Execute a server-sent command once and return its result."""
         cmd_type = command.get('command_type', '')
-        cmd_id = command.get('command_id', str(uuid.uuid4()))
+        cmd_id = str(command.get('command_id') or "")
+        if not self._claim_command_once(cmd_id):
+            return {
+                "command_id": cmd_id,
+                "agent_id": self.config.agent_id,
+                "command_type": cmd_type,
+                "status": "duplicate_or_unclaimable",
+                "result": {"error": "command already claimed or local replay store unavailable"},
+            }
         params = command.get('parameters', {})
         
         logger.info(f"Executing command: {cmd_type} (ID: {cmd_id})")

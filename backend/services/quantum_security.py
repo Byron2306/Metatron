@@ -109,6 +109,18 @@ class QuantumSecurityService:
             self.mode = "pqcrypto"
         else:
             self.mode = "simulation"
+
+        # The implemented algorithm paths below use liboqs; merely importing
+        # pqcrypto does not select its primitives. Never silently operate with
+        # simulated key/signature operations in a production-like environment.
+        from backend.services.runtime_environment import is_production_like
+        if is_production_like() and not LIBOQS_AVAILABLE:
+            # __init__ marks the singleton initialized early for recursion
+            # safety; reset it so a later retry cannot reuse partial state.
+            self._initialized = False
+            raise RuntimeError(
+                "Production PQC requires an available liboqs backend; refusing simulation fallback"
+            )
         
         # Quantum-safe hash functions
         self.hash_algorithm = "SHA3-256"  # Quantum-resistant

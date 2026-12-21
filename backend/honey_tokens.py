@@ -202,12 +202,15 @@ class HoneyTokenManager:
             result.append(token_dict)
         return result
     
-    def get_token(self, token_id: str) -> Optional[Dict]:
-        """Get a specific token"""
+    def get_token(self, token_id: str, *, include_value: bool = False) -> Optional[Dict]:
+        """Get token metadata; reveal raw canary only on explicitly authorized paths."""
         token = self.tokens.get(token_id)
         if token:
             token_dict = asdict(token)
             token_dict["token_type"] = token.token_type.value
+            if not include_value:
+                value = token_dict.get("token_value", "")
+                token_dict["token_value"] = value[:8] + "..." + value[-4:] if len(value) > 12 else "[REDACTED]"
             return token_dict
         return None
     

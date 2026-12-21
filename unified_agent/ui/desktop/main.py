@@ -2322,6 +2322,13 @@ class UnifiedAgentCore:
 
     def __init__(self):
         self.config = AgentConfig()
+        try:
+            auth_path = Path.home() / ".seraph-agent-auth.json"
+            auth = json.loads(auth_path.read_text(encoding="utf-8")) if auth_path.exists() else {}
+            if auth.get("agent_id") == self.config.agent_id:
+                self.config.auth_token = str(auth.get("auth_token") or "")
+        except (OSError, ValueError, TypeError):
+            logger.warning("Unable to load persisted unified-agent credential")
         self.running = False
         self.threads = []
         self.registered = False
@@ -2374,6 +2381,13 @@ class UnifiedAgentCore:
                 "Content-Type": "application/json",
                 "User-Agent": f"SeraphAgent/{self.config.agent_name}"
             })
+        if self.config.auth_token:
+            self._session.headers.update({
+                "X-Agent-Id": self.config.agent_id,
+                "X-Agent-Token": self.config.auth_token,
+            })
+        elif self.config.enrollment_key:
+            self._session.headers["X-Enrollment-Key"] = self.config.enrollment_key
         # Ensure auth token is set
         if self._backend_token and "Authorization" not in self._session.headers:
             self._session.headers["Authorization"] = f"Bearer {self._backend_token}"
@@ -2387,12 +2401,12 @@ class UnifiedAgentCore:
         base = self.BACKEND_URL.rstrip("/")
         return f"{base}{path}"
 
-    def _safe_post(self, path: str, payload: dict, timeout: int = 10) -> Optional[dict]:
+    def _safe_post(self, path: str, payload: dict, timeout: int = 10, headers: Optional[dict] = None) -> Optional[dict]:
         session = self._get_session()
         if session is None:
             return None
         try:
-            resp = session.post(self._server_url(path), json=payload, timeout=timeout)
+            resp = session.post(self._server_url(path), json=payload, timeout=timeout, headers=headers)
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
@@ -2452,26 +2466,34 @@ class UnifiedAgentCore:
         }
 
         result = self._safe_post("/api/unified/agents/register", payload, timeout=3)
-        if result and result.get("status") == "registered":
+        if result and result.get("status") in {"registered", "updated"} and result.get("auth_token"):
+            self.config.auth_token = str(result["auth_token"])
             self.registered = True
-            logger.info(f"Registered with unified server as {self.config.agent_id}")
-            self._log("Registered with unified server")
-        elif result is None:
-            check = self._safe_get(f"/api/unified/agents/{self.config.agent_id}", timeout=3)
-            if check and check.get("agent_id") == self.config.agent_id:
-                self.registered = True
-                logger.info(f"Agent already registered: {self.config.agent_id}")
-                self._log("Agent already registered with unified server")
-        if not self.registered:
-            # handle 409
             session = self._get_session()
             if session is not None:
+                session.headers.pop("X-Enrollment-Key", None)
+                session.headers.update({
+                    "X-Agent-Id": self.config.agent_id,
+                    "X-Agent-Token": self.config.auth_token,
+                })
+            # Persist the bearer token in a user-only file, never in logs.
+            try:
+                token_path = Path.home() / ".seraph-agent-auth.json"
+                token_path.write_text(json.dumps({"agent_id": self.config.agent_id,
+                                                  "auth_token": self.config.auth_token}), encoding="utf-8")
                 try:
-                    resp = session.post(self._server_url("/api/unified/agents/register"), json=payload, timeout=3)
-                    if resp.status_code in (200, 201, 409):
-                        self.registered = True
-                except Exception:
+                    token_path.chmod(0o600)
+                except OSError:
                     pass
+            except OSError as exc:
+                logger.error("Could not persist agent credential securely: %s", exc)
+                self.registered = False
+                return False
+            logger.info("Registered unified agent %s", self.config.agent_id)
+            self._log("Registered with unified server")
+        else:
+            self.registered = False
+            logger.warning("Unified agent registration failed or returned no credential")
 
         # --- Also register with main backend via heartbeat event ---
         self._send_backend_heartbeat()
@@ -2547,6 +2569,20 @@ class UnifiedAgentCore:
             caps.append("resource_monitoring")
         return caps
 
+    def _signed_telemetry_headers(self, payload: dict) -> dict:
+        token = str(self.config.auth_token or "")
+        if not token:
+            raise RuntimeError("Agent must be enrolled before telemetry upload")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(24)
+        envelope = {"sensor_id": self.config.agent_id, "timestamp": timestamp,
+                    "nonce": nonce, "payload": payload}
+        canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        signature = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return {"X-Agent-Id": self.config.agent_id, "X-Agent-Token": token,
+                "X-Agent-Timestamp": timestamp, "X-Agent-Nonce": nonce,
+                "X-Agent-Signature": signature}
+
     # -------------------- Heartbeat --------------------
     def send_heartbeat(self) -> bool:
         """Send heartbeat with system metrics and queued alerts to BOTH servers."""
@@ -2580,7 +2616,11 @@ class UnifiedAgentCore:
             "alerts": alerts_to_send
         }
 
-        result = self._safe_post(f"/api/unified/agents/{self.config.agent_id}/heartbeat", payload)
+        result = self._safe_post(
+            f"/api/unified/agents/{self.config.agent_id}/heartbeat",
+            payload,
+            headers=self._signed_telemetry_headers(payload),
+        )
         ok = result and result.get("status") == "ok"
 
         # Always also send heartbeat to backend for admin dashboard
@@ -5189,6 +5229,8 @@ class AgentConfig:
     bluetooth_scanning: bool = True
     update_interval: int = 30
     heartbeat_interval: int = 60
+    enrollment_key: str = field(default_factory=lambda: os.environ.get("SERAPH_ENROLLMENT_KEY", ""))
+    auth_token: str = ""
 
     def __post_init__(self):
         if not self.agent_id:

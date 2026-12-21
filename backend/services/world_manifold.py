@@ -72,8 +72,13 @@ class WorldManifoldService:
         resonance_state = self.resonance.get_current_state() or await self.resonance.refresh_collective_resonance()
         quorum_decision = self.quorum_engine.get_last_decision()
         
+        # 4. Compute an evidence-backed, tenant/domain-scoped graph snapshot.
+        # This graph-risk output is advisory; it is context only and cannot authorize actions.
+        graph_risk_snapshot = await self.world_model.compute_graph_risk_snapshot(tenant_id=domain)
+
         # 4. Compute World State Snapshot Hash from actual manifold components
         world_state_data = json.dumps({
+            "graph_risk_snapshot_sha256": graph_risk_snapshot.get("snapshot_sha256"),
             "formation_truth": formation_truth.formation_truth_id if formation_truth else "unknown",
             "formation_order": f_order_state.formation_order_id if f_order_state else "unknown",
             "genesis_score": g_score.genesis_score_id if g_score else "unknown",
@@ -107,6 +112,15 @@ class WorldManifoldService:
             )
         )
         authoritative_evidence = {
+            "world_graph_risk": {
+                "status": graph_risk_snapshot.get("status"),
+                "snapshot_sha256": graph_risk_snapshot.get("snapshot_sha256"),
+                "tenant_id": graph_risk_snapshot.get("tenant_id"),
+                "evidence_edge_count": graph_risk_snapshot.get("evidence_edge_count", 0),
+                "unverified_edges_excluded": graph_risk_snapshot.get("unverified_edges_excluded", True),
+                "advisory_only": True,
+                "evidence_refs": graph_risk_snapshot.get("evidence_refs", []),
+            },
             "formation_truth": {
                 "ref": formation_truth.formation_truth_id if formation_truth else None,
                 "status": getattr(formation_truth, "status", None),
