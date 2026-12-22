@@ -42,6 +42,14 @@ class WorldEntity(BaseModel):
     attributes: Dict[str, Any] = Field(default_factory=dict)
     first_seen: datetime = Field(default_factory=datetime.utcnow)
     last_seen: datetime = Field(default_factory=datetime.utcnow)
+    # Phase 3 (OpenCTI STIX 2.1 bi-temporal provenance & markings)
+    stix_id: Optional[str] = None
+    stix_type: Optional[str] = None
+    marking_refs: List[str] = Field(default_factory=list)
+    confidence: int = 50
+    valid_from: Optional[datetime] = None
+    valid_until: Optional[datetime] = None
+    provenance: Dict[str, Any] = Field(default_factory=dict)
 
 
 class WorldEdge(BaseModel):
@@ -49,6 +57,13 @@ class WorldEdge(BaseModel):
     target: str
     relation: str
     created: datetime = Field(default_factory=datetime.utcnow)
+    # Phase 3 (OpenCTI STIX 2.1 SRO temporal & provenance metadata)
+    stix_id: Optional[str] = None
+    start_time: Optional[datetime] = None
+    stop_time: Optional[datetime] = None
+    confidence: int = 50
+    marking_refs: List[str] = Field(default_factory=list)
+    provenance: Dict[str, Any] = Field(default_factory=dict)
 
 
 class Campaign(BaseModel):
@@ -620,3 +635,200 @@ class WorldModelService:
 
     def reset_failure_count(self):
         self.constitutional_failure_count = 0
+
+    # --- Phase 3: OpenCTI STIX 2.1 Bi-Temporal Graph & Provenance ---
+    def _ensure_stix_stores(self) -> None:
+        if not hasattr(self, "_stix_entities"):
+            self._stix_entities: Dict[str, WorldEntity] = {}
+        if not hasattr(self, "_stix_edges"):
+            self._stix_edges: Dict[str, WorldEdge] = {}
+
+    def upsert_stix_entity(
+        self,
+        *,
+        stix_type: str,
+        canonical_key: Any,
+        entity_type: Any = None,
+        attributes: Optional[Dict[str, Any]] = None,
+        marking_refs: Optional[List[str]] = None,
+        confidence: int = 75,
+        valid_from: Optional[datetime] = None,
+        valid_until: Optional[datetime] = None,
+        source_ref: str = "identity--seraph-sensor-local",
+        observation_ids: Optional[List[str]] = None,
+        decay_model: str = "default",
+        feed_trust_tier: str = "internal_sensor",
+    ) -> WorldEntity:
+        from datetime import timezone as _tz
+        from backend.services.stix_world_graph import (
+            compute_multi_source_confidence,
+            stix_standard_id,
+            validate_cti_ingestion,
+        )
+
+        self._ensure_stix_stores()
+        marks = list(marking_refs or ["marking-definition--tlp-amber-strict", "marking-definition--pap-green"])
+        ok, reason, capped_conf = validate_cti_ingestion(
+            marking_refs=marks,
+            confidence=confidence,
+            feed_trust_tier=feed_trust_tier,
+        )
+        if not ok:
+            raise ValueError(reason)
+
+        sid = stix_standard_id(stix_type, canonical_key)
+        now = datetime.now(_tz.utc)
+        if isinstance(entity_type, EntityType):
+            etype = entity_type
+        elif entity_type is not None:
+            try:
+                etype = EntityType(str(entity_type).lower())
+            except ValueError:
+                etype = next(iter(EntityType))
+        else:
+            etype = next(iter(EntityType))
+
+        existing = self._stix_entities.get(sid)
+        if existing is not None:
+            prov = dict(existing.provenance or {})
+            obs_set = list(dict.fromkeys([*(prov.get("observation_ids") or []), *(observation_ids or [])]))
+            sources = list(dict.fromkeys([*(prov.get("corroborating_sources") or [prov.get("source_ref", source_ref)]), source_ref]))
+            merged_conf = compute_multi_source_confidence(
+                capped_conf,
+                feed_trust_tier=feed_trust_tier,
+                corroborating_source_count=len(sources),
+                existing_confidence=existing.confidence,
+            )
+            merged_marks = list(dict.fromkeys([*existing.marking_refs, *marks]))
+            merged_attrs = {**existing.attributes, **(attributes or {})}
+            prov.update({
+                "source_ref": prov.get("source_ref") or source_ref,
+                "corroborating_sources": sources,
+                "observation_ids": obs_set,
+                "last_seen": now.isoformat(),
+                "decay_model": decay_model or prov.get("decay_model", "default"),
+                "feed_trust_tier": feed_trust_tier,
+            })
+            updated = existing.model_copy(update={
+                "attributes": merged_attrs,
+                "last_seen": now,
+                "marking_refs": merged_marks,
+                "confidence": merged_conf,
+                "valid_from": valid_from or existing.valid_from,
+                "valid_until": valid_until or existing.valid_until,
+                "provenance": prov,
+            })
+            self._stix_entities[sid] = updated
+            return updated
+
+        prov = {
+            "source_ref": source_ref,
+            "corroborating_sources": [source_ref],
+            "observation_ids": list(observation_ids or []),
+            "first_seen": now.isoformat(),
+            "last_seen": now.isoformat(),
+            "decay_model": decay_model,
+            "feed_trust_tier": feed_trust_tier,
+        }
+        ent = WorldEntity(
+            id=sid,
+            type=etype,
+            attributes=dict(attributes or {}),
+            first_seen=now,
+            last_seen=now,
+            stix_id=sid,
+            stix_type=stix_type,
+            marking_refs=marks,
+            confidence=capped_conf,
+            valid_from=valid_from or now,
+            valid_until=valid_until,
+            provenance=prov,
+        )
+        self._stix_entities[sid] = ent
+        return ent
+
+    def upsert_stix_edge(
+        self,
+        *,
+        source_id: str,
+        target_id: str,
+        relation: str,
+        confidence: int = 75,
+        marking_refs: Optional[List[str]] = None,
+        start_time: Optional[datetime] = None,
+        stop_time: Optional[datetime] = None,
+        observation_ids: Optional[List[str]] = None,
+    ) -> WorldEdge:
+        from datetime import timezone as _tz
+        from backend.services.stix_world_graph import stix_relationship_id
+
+        self._ensure_stix_stores()
+        now = datetime.now(_tz.utc)
+        rid = stix_relationship_id(source_id, relation, target_id)
+        marks = list(marking_refs or ["marking-definition--tlp-amber-strict", "marking-definition--pap-green"])
+        edge = WorldEdge(
+            source=source_id,
+            target=target_id,
+            relation=relation,
+            created=now,
+            stix_id=rid,
+            start_time=start_time or now,
+            stop_time=stop_time,
+            confidence=max(0, min(100, int(confidence))),
+            marking_refs=marks,
+            provenance={"observation_ids": list(observation_ids or [])},
+        )
+        self._stix_edges[rid] = edge
+        return edge
+
+    def query_entities_at(self, as_of: Optional[datetime] = None) -> List[WorldEntity]:
+        from backend.services.stix_world_graph import is_bitemporally_valid
+
+        self._ensure_stix_stores()
+        return [
+            e for e in self._stix_entities.values()
+            if is_bitemporally_valid(e.valid_from, e.valid_until, as_of=as_of, created=e.first_seen)
+        ]
+
+    def export_stix_bundle(
+        self,
+        *,
+        destination_scope: str = "mcp_external",
+        action_class: str = "passive_read",
+        as_of: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        from backend.services.stix_world_graph import check_sharing_allowed, is_bitemporally_valid
+
+        self._ensure_stix_stores()
+        exported_entities: List[Dict[str, Any]] = []
+        allowed_ids = set()
+        denied_count = 0
+        for ent in self._stix_entities.values():
+            if not is_bitemporally_valid(ent.valid_from, ent.valid_until, as_of=as_of, created=ent.first_seen):
+                continue
+            dec = check_sharing_allowed(ent.marking_refs, destination_scope=destination_scope, action_class=action_class)
+            if dec.allowed:
+                exported_entities.append(ent.model_dump(mode="json"))
+                allowed_ids.add(ent.id)
+            else:
+                denied_count += 1
+
+        exported_edges: List[Dict[str, Any]] = []
+        for edge in self._stix_edges.values():
+            if edge.source not in allowed_ids or edge.target not in allowed_ids:
+                continue
+            if not is_bitemporally_valid(edge.start_time, edge.stop_time, as_of=as_of, created=edge.created):
+                continue
+            dec = check_sharing_allowed(edge.marking_refs, destination_scope=destination_scope, action_class=action_class)
+            if dec.allowed:
+                exported_edges.append(edge.model_dump(mode="json"))
+            else:
+                denied_count += 1
+
+        return {
+            "type": "bundle",
+            "spec_version": "2.1",
+            "destination_scope": destination_scope,
+            "objects": [*exported_entities, *exported_edges],
+            "denied_by_marking_count": denied_count,
+        }

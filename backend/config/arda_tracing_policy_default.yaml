@@ -1,0 +1,22 @@
+# Declarative ARDA TracingPolicy projection (compiled into ARDA BPF maps -- NO second eBPF runtime!)
+apiVersion: arda.seraph.local/v1alpha1
+kind: ArdaTracingPolicy
+metadata:
+  name: protect-seraph-secrets-and-exec
+  generation: gen16
+  scope: 3260
+spec:
+  lsmHooks:
+    - hook: "bprm_check_security"
+      matchInodesFrom: "arda_kernel_map.json#critical"
+      emitExecId: true
+      action: "Override(-EACCES)"
+    - hook: "file_open"
+      matchPaths: ["/etc/arda/*", "/run/secrets/*"]
+      excludeParentExecIds: ["seraph-backend", "arda-ring0"]
+      emitExecId: true
+      action: "Sigkill"
+    - hook: "socket_connect"
+      matchPaths: ["/usr/bin/curl", "/usr/bin/nc"]
+      emitExecId: true
+      action: "Audit"

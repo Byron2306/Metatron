@@ -100,6 +100,20 @@ class KernelPolicyProjectionService:
             "service": standard_profile
         }
 
+    def compile_tracing_policy(self, policy_spec: Any) -> Any:
+        """
+        Phase 3 (Tetragon -> ARDA): Compile a declarative ArdaTracingPolicy
+        (dict or YAML path) into ARDA's existing BPF LSM map projection bundle
+        (strictly user-space, zero live BPF writes).
+        """
+        from pathlib import Path as _Path
+        from backend.services.arda_tracing_policy import ArdaTracingPolicyCompiler
+
+        compiler = ArdaTracingPolicyCompiler()
+        if isinstance(policy_spec, (str, _Path)):
+            return compiler.compile_yaml_file(policy_spec)
+        return compiler.compile_dict(policy_spec)
+
 # Global Singleton
 _policy_service = None
 

@@ -1140,6 +1140,21 @@ def integrate_with_honey_tokens(honey_token_manager):
     logger.info("Integrated deception engine with honey token manager")
 
 
+def validate_deception_port_budget(port: int, decoy_name: str = "decoy", allocated_ports: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Phase 3 (T-Pot): Validate decoy port against Seraph/ARDA/SSH reserved budget."""
+    from backend.services.deception_orchestrator import PortBudgetValidator
+
+    validator = PortBudgetValidator(allocated_ports=allocated_ports)
+    return validator.validate_port(port, decoy_name=decoy_name).model_dump()
+
+
+def validate_deception_compose_profiles(compose_path: str = "docker-compose.deception-profiles.yml") -> Dict[str, Any]:
+    """Phase 3 (T-Pot): Fail-closed isolation validation for opt-in deception Compose profiles."""
+    from backend.services.deception_orchestrator import ComposeIsolationValidator
+
+    return ComposeIsolationValidator().validate_yaml_file(compose_path).model_dump()
+
+
 def integrate_with_ransomware_protection(ransomware_detector):
     """Connect deception engine with ransomware detector"""
     deception_engine.set_ransomware_detector(ransomware_detector)
