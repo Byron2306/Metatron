@@ -303,7 +303,7 @@ async def _stop_idle_reaper() -> None:
 
 
 def _allow_any_authenticated_user_for_runtime() -> bool:
-    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -321,7 +321,7 @@ def _runtime_user_authorized(user: Optional[dict], permission: str) -> bool:
 
 def _allow_public_runtime_reads() -> bool:
     """Permit unauthenticated read-only runtime catalog access in local/non-strict mode."""
-    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -389,11 +389,7 @@ async def _start_tool_runtime(
         runtime_target=runtime_target or "server",
         agent_id=agent_id,
         actor=user.get("email", user.get("id", "unknown")),
-        governance_context={
-            "approved": True,
-            "decision_id": f"integration-{tool}-direct",
-            "queue_id": f"integration-{tool}-direct",
-        },
+        governance_context=None,
     )
     await emit_world_event(
         get_db(),
@@ -860,3 +856,31 @@ async def get_artifact(job_id: str, filename: str, request: Request, user: dict 
     if not os.path.exists(candidate):
         raise HTTPException(status_code=404, detail='file not found')
     return FileResponse(candidate, filename=filename)
+
+
+@router.get("/sensors/health")
+async def get_observation_sensor_health(
+    stale_after_seconds: int = 300,
+    current_user: dict = Depends(get_current_user),
+):
+    """Security Onion-style sensor health & freshness summary on canonical observation_fabric."""
+    try:
+        from services.sensor_health import get_sensor_health_summary
+    except ImportError:
+        from backend.services.sensor_health import get_sensor_health_summary
+    return await get_sensor_health_summary(get_db(), stale_after_seconds=stale_after_seconds)
+
+
+@router.get("/sensors/lineage")
+async def get_observation_alert_lineage(
+    alert_id: Optional[str] = None,
+    observation_id: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Event-to-alert-to-SOAR lineage on canonical observation_fabric."""
+    try:
+        from services.sensor_health import build_event_to_alert_lineage
+    except ImportError:
+        from backend.services.sensor_health import build_event_to_alert_lineage
+    obs_ids = [observation_id] if observation_id else []
+    return await build_event_to_alert_lineage(get_db(), observation_ids=obs_ids, alert_id=alert_id)

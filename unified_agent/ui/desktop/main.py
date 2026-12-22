@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 import socket
 import hashlib
+import hmac
 import secrets
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
@@ -3839,9 +3840,26 @@ class UnifiedAgentCore:
                 'parent_process': str(event_data.get('ppid', '')),
                 'timestamp': event_data.get('timestamp', datetime.now(timezone.utc).isoformat())
             }
+            sensor_headers = {}
+            sensor_key = os.environ.get("SERAPH_SENSOR_KEY", "")
+            if sensor_key:
+                ts = str(int(time.time()))
+                nonce = secrets.token_hex(16)
+                canonical = json.dumps(
+                    {"sensor_id": payload["host_id"], "timestamp": ts, "nonce": nonce, "payload": payload},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+                ).encode("utf-8")
+                sig = hmac.new(sensor_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+                sensor_headers = {
+                    "X-Seraph-Sensor-Id": str(payload["host_id"]),
+                    "X-Seraph-Sensor-Timestamp": ts,
+                    "X-Seraph-Sensor-Nonce": nonce,
+                    "X-Seraph-Sensor-Signature": sig,
+                }
             resp = session.post(
                 self._backend_url('/api/cli/event'),
                 json=payload,
+                headers=sensor_headers,
                 timeout=5
             )
             if resp.status_code < 300:

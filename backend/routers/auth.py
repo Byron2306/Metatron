@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Depends, Header
 from datetime import datetime, timezone
 import os
 import uuid
+import hmac
 
 from .dependencies import (
     UserCreate, UserLogin, UserResponse, TokenResponse, RoleUpdate,
@@ -122,7 +123,7 @@ async def setup_admin(
     # Optional setup token guard
     required_token = os.environ.get("SETUP_TOKEN", "").strip()
     if required_token:
-        if not x_setup_token or x_setup_token != required_token:
+        if not x_setup_token or not hmac.compare_digest(x_setup_token, required_token):
             raise HTTPException(status_code=403, detail="Invalid or missing X-Setup-Token header")
 
     db = get_db()
@@ -136,6 +137,9 @@ async def setup_admin(
     normalized_email = user_data.email.strip().lower()
     existing_user = await db.users.find_one({"email": normalized_email})
     if existing_user:
+        # Require existing account password before elevating to first admin.
+        if not verify_password(user_data.password, existing_user.get("password", "")):
+            raise HTTPException(status_code=403, detail="Existing account credentials are required")
         # Promote the already-registered account to admin
         await db.users.update_one(
             {"email": normalized_email},

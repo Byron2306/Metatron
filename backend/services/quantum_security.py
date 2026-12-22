@@ -109,6 +109,13 @@ class QuantumSecurityService:
             self.mode = "pqcrypto"
         else:
             self.mode = "simulation"
+
+        from backend.services.runtime_environment import is_production_like
+        if is_production_like() and not LIBOQS_AVAILABLE:
+            self._initialized = False
+            raise RuntimeError(
+                "Production PQC requires an available liboqs backend; refusing simulation fallback"
+            )
         
         # Quantum-safe hash functions
         self.hash_algorithm = "SHA3-256"  # Quantum-resistant

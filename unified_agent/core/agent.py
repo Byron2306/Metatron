@@ -22,6 +22,7 @@ import uuid
 import time
 import socket
 import hashlib
+import secrets
 import hmac
 import logging
 import platform
@@ -12045,9 +12046,26 @@ class CLITelemetryMonitor(MonitorModule):
                 'is_lolbin': event_data.get('is_lolbin', False)
             }
             
+            sensor_headers = {}
+            sensor_key = os.environ.get("SERAPH_SENSOR_KEY", "")
+            if sensor_key:
+                ts = str(int(time.time()))
+                nonce = secrets.token_hex(16)
+                canonical = json.dumps(
+                    {"sensor_id": payload["host_id"], "timestamp": ts, "nonce": nonce, "payload": payload},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+                ).encode("utf-8")
+                sig = hmac.new(sensor_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+                sensor_headers = {
+                    "X-Seraph-Sensor-Id": str(payload["host_id"]),
+                    "X-Seraph-Sensor-Timestamp": ts,
+                    "X-Seraph-Sensor-Nonce": nonce,
+                    "X-Seraph-Sensor-Signature": sig,
+                }
             response = requests.post(
                 f"{self.backend_url}/api/cli/event",
                 json=payload,
+                headers=sensor_headers,
                 timeout=5
             )
             

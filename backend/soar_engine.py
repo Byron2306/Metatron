@@ -1569,6 +1569,28 @@ class SOAREngine:
 
         return True
     
+
+    async def execute_typed_connector(
+        self,
+        connector_name: str,
+        payload: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        db: Any = None,
+    ) -> Dict[str, Any]:
+        """Execute a registered Shuffle-style typed, idempotent SOAR connector."""
+        try:
+            from services.soar_connectors import soar_connector_registry
+        except ImportError:
+            from backend.services.soar_connectors import soar_connector_registry
+        receipt = await soar_connector_registry.execute(
+            connector_name,
+            payload,
+            idempotency_key=idempotency_key,
+            db=db,
+        )
+        return receipt.model_dump()
+
     async def execute_playbook(self, playbook_id: str, event: Dict, db=None) -> PlaybookExecution:
         """Execute a playbook"""
         playbook = self.playbooks.get(playbook_id)

@@ -78,6 +78,9 @@ class ThreatIndicator:
     last_seen: Optional[str] = None
     confidence: int = 50  # 0-100
     references: List[str] = field(default_factory=list)
+    source_version: Optional[str] = None
+    source_digest: Optional[str] = None
+    valid_until: Optional[str] = None
 
 @dataclass
 class ThreatMatch:
@@ -87,6 +90,7 @@ class ThreatMatch:
     query_value: str = ""
     query_type: str = ""
     matched_at: str = ""
+    feed_health: Dict[str, str] = field(default_factory=dict)
 
 # =============================================================================
 # THREAT INTELLIGENCE FEEDS
@@ -107,26 +111,78 @@ class ThreatIntelFeed:
         }
         self.indicator_details: Dict[str, ThreatIndicator] = {}
         self.last_updated: Optional[datetime] = None
+        self.source_digest: Optional[str] = None
+        self.max_age_hours: int = int(os.environ.get('THREAT_INTEL_MAX_AGE_HOURS', '24'))
         self.cache_file = CACHE_DIR / f"{name}_cache.json"
     
     async def update(self):
         """Update feed from source"""
         raise NotImplementedError
     
-    def check(self, ioc_type: str, value: str) -> Optional[ThreatIndicator]:
-        """Check if value exists in feed"""
-        value_lower = value.lower().strip()
-        if value_lower in self.indicators.get(ioc_type, set()):
-            return self.indicator_details.get(f"{ioc_type}:{value_lower}")
+    def is_stale(self, now: Optional[datetime] = None) -> bool:
+        """Return True if the feed has never been updated or exceeds max_age_hours."""
+        if self.last_updated is None:
+            return True
+        current = now or datetime.now(timezone.utc)
+        updated = self.last_updated if self.last_updated.tzinfo is not None else self.last_updated.replace(tzinfo=timezone.utc)
+        return (current - updated) > timedelta(hours=self.max_age_hours)
+
+    def health_status(self, now: Optional[datetime] = None) -> str:
+        if self.last_updated is None:
+            return "uninitialized"
+        return "stale" if self.is_stale(now=now) else "healthy"
+
+    @staticmethod
+    def _is_indicator_expired(indicator: ThreatIndicator, now: Optional[datetime] = None) -> bool:
+        if not indicator.valid_until:
+            return False
+        try:
+            exp = datetime.fromisoformat(indicator.valid_until.replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+        current = now or datetime.now(timezone.utc)
+        return current > exp
+
+    def check(self, ioc_type: str, value: str, *, now: Optional[datetime] = None) -> Optional[ThreatIndicator]:
+        """Check indicator only when feed is fresh and the indicator's valid_until has not expired."""
+        if self.is_stale(now=now):
+            return None
+        val = value.lower().strip()
+        if val in self.indicators.get(ioc_type, set()):
+            indicator = self.indicator_details.get(val)
+            if indicator is None:
+                indicator = ThreatIndicator(
+                    ioc_type=ioc_type,
+                    value=val,
+                    threat_level="medium",
+                    source=self.name,
+                    source_version=self.last_updated.isoformat() if self.last_updated else None,
+                    source_digest=self.source_digest,
+                )
+            if self._is_indicator_expired(indicator, now=now):
+                return None
+            return indicator
         return None
-    
+
     def save_cache(self):
         """Save feed to local cache"""
         try:
+            if self.last_updated is not None:
+                default_valid_until = (self.last_updated + timedelta(hours=self.max_age_hours)).isoformat()
+                for ind in self.indicator_details.values():
+                    if not ind.valid_until:
+                        ind.valid_until = default_valid_until
+                    if not ind.source_version:
+                        ind.source_version = self.last_updated.isoformat()
+                    if self.source_digest and not ind.source_digest:
+                        ind.source_digest = self.source_digest
             cache_data = {
                 "name": self.name,
                 "last_updated": self.last_updated.isoformat() if self.last_updated else None,
-                "indicators": {k: list(v) for k, v in self.indicators.items()},
+                "source_digest": self.source_digest,
+                "indicators": {k: sorted(v) for k, v in self.indicators.items()},
                 "details": {k: asdict(v) for k, v in self.indicator_details.items()}
             }
             with open(self.cache_file, 'w') as f:
@@ -445,7 +501,8 @@ class ThreatIntelManager:
         if cache_key in self.match_cache:
             return self.match_cache[cache_key]
         
-        # Check all feeds
+        feed_health = {fname: f.health_status() for fname, f in self.feeds.items()}
+        # Check all fresh feeds (stale feeds and expired IOCs refuse matches)
         for feed_name, feed in self.feeds.items():
             indicator = feed.check(ioc_type, value)
             if indicator:
@@ -454,7 +511,8 @@ class ThreatIntelManager:
                     indicator=indicator,
                     query_value=value,
                     query_type=ioc_type,
-                    matched_at=datetime.now(timezone.utc).isoformat()
+                    matched_at=datetime.now(timezone.utc).isoformat(),
+                    feed_health=feed_health,
                 )
                 self.match_cache[cache_key] = match
                 return match
@@ -464,7 +522,8 @@ class ThreatIntelManager:
             matched=False,
             query_value=value,
             query_type=ioc_type,
-            matched_at=datetime.now(timezone.utc).isoformat()
+            matched_at=datetime.now(timezone.utc).isoformat(),
+            feed_health=feed_health,
         )
         return match
     

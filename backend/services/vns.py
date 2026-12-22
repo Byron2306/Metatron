@@ -19,8 +19,17 @@ from enum import Enum
 from collections import defaultdict, deque
 import uuid
 import re
+import ipaddress
 
 logger = logging.getLogger(__name__)
+
+
+def _is_valid_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip())
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 class FlowDirection(Enum):
@@ -28,6 +37,7 @@ class FlowDirection(Enum):
     INBOUND = "inbound"
     OUTBOUND = "outbound"
     LATERAL = "lateral"  # East-west
+    UNKNOWN = "unknown"
 
 
 class FlowStatus(Enum):
@@ -272,35 +282,27 @@ class VirtualNetworkSensor:
         self._persist_artifact("vns_runtime_state", snapshot)
     
     def _get_zone(self, ip: str) -> str:
-        """Determine network zone for IP"""
+        """Classify valid IPv4/IPv6 addresses; malformed values are unknown."""
         try:
-            ip_int = struct.unpack('!I', socket.inet_aton(ip))[0]
-            
-            if ip.startswith('10.'):
-                return "internal"
-            elif ip.startswith('172.'):
-                second = int(ip.split('.')[1])
-                if 16 <= second <= 31:
-                    return "internal"
-            elif ip.startswith('192.168.'):
-                return "internal"
-            
-            return "external"
-        except:
+            address = ipaddress.ip_address(str(ip).strip())
+        except (TypeError, ValueError):
             return "unknown"
-    
+        return "internal" if address.is_private or address.is_loopback or address.is_link_local else "external"
+
     def _get_direction(self, src_ip: str, dst_ip: str) -> FlowDirection:
         """Determine flow direction"""
         src_zone = self._get_zone(src_ip)
         dst_zone = self._get_zone(dst_ip)
-        
+        if "unknown" in (src_zone, dst_zone):
+            return FlowDirection.UNKNOWN
         if src_zone == "internal" and dst_zone == "external":
             return FlowDirection.OUTBOUND
-        elif src_zone == "external" and dst_zone == "internal":
+        if src_zone == "external" and dst_zone == "internal":
             return FlowDirection.INBOUND
-        else:
+        if src_zone == "internal" and dst_zone == "internal":
             return FlowDirection.LATERAL
-    
+        return FlowDirection.UNKNOWN
+
     def _compute_ja3(self, tls_client_hello: bytes) -> str:
         """Compute JA3 hash from TLS ClientHello (simplified)"""
         # In production, parse actual ClientHello
@@ -379,7 +381,22 @@ class VirtualNetworkSensor:
         source_event_type: Optional[str] = None,
         source_event_id: Optional[str] = None,
     ) -> NetworkFlow:
-        """Record a network flow"""
+        """Record a network flow after validating untrusted sensor fields."""
+        try:
+            src_ip = str(ipaddress.ip_address(src_ip.strip()))
+            dst_ip = str(ipaddress.ip_address(dst_ip.strip()))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("src_ip and dst_ip must be valid IP addresses") from exc
+        for name, port in (("src_port", src_port), ("dst_port", dst_port)):
+            if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
+                raise ValueError(f"{name} must be an integer from 0 to 65535")
+        for name, count in (("bytes_sent", bytes_sent), ("bytes_recv", bytes_recv),
+                            ("packets_sent", packets_sent), ("packets_recv", packets_recv)):
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        protocol = str(protocol or "").upper()
+        if protocol not in {"TCP", "UDP", "ICMP", "ICMPV6", "OTHER"}:
+            raise ValueError("protocol must be TCP, UDP, ICMP, ICMPV6, or OTHER")
         
         flow_id = f"flow-{uuid.uuid4().hex[:12]}"
         now = datetime.now(timezone.utc).isoformat()
@@ -503,7 +520,17 @@ class VirtualNetworkSensor:
         source_event_type: Optional[str] = None,
         source_event_id: Optional[str] = None,
     ) -> DNSQuery:
-        """Record a DNS query"""
+        """Record validated DNS telemetry; treat all sensor fields as untrusted."""
+        try:
+            src_ip = str(ipaddress.ip_address(src_ip.strip()))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("src_ip must be a valid IP address") from exc
+        query_name = str(query_name or "").strip().rstrip(".").lower()
+        if not query_name or len(query_name) > 253 or any(len(label) > 63 for label in query_name.split(".")):
+            raise ValueError("query_name must be a valid DNS name up to 253 characters")
+        response_ips = response_ips or []
+        if any(not isinstance(answer, str) or not _is_valid_ip(answer) for answer in response_ips):
+            raise ValueError("response_ips must contain valid IP addresses")
         
         query_id = f"dns-{uuid.uuid4().hex[:12]}"
         now = datetime.now(timezone.utc).isoformat()
@@ -515,14 +542,16 @@ class VirtualNetworkSensor:
         
         # Check against suspicious TLDs/domains
         for sus_domain in self.suspicious_domains:
-            if query_name.endswith(sus_domain):
-                threat_indicators.append(f"Suspicious domain: {sus_domain}")
+            root = sus_domain.lstrip(".").lower().rstrip(".")
+            if query_name == root or query_name.endswith("." + root):
+                threat_indicators.append(f"Suspicious domain: {root}")
                 is_suspicious = True
         
-        # Check for canary domains
+        # Canary matching is DNS-label aware; substrings are not identities.
         for canary in self.canary_domains:
-            if canary in query_name:
-                threat_indicators.append(f"Canary domain accessed: {canary}")
+            root = canary.strip().lower().rstrip(".").lstrip(".")
+            if query_name == root or query_name.endswith("." + root):
+                threat_indicators.append(f"Canary domain accessed: {root}")
                 is_suspicious = True
         
         # Check for DGA-like patterns
@@ -1321,9 +1350,10 @@ class VirtualNetworkSensor:
     # =========================================================================
     
     def add_canary_ip(self, ip: str):
-        """Add a canary IP"""
-        self.canary_ips.add(ip)
-        logger.info(f"VNS: Added canary IP {ip}")
+        """Add a validated canary IP"""
+        normalized = str(ipaddress.ip_address(ip.strip()))
+        self.canary_ips.add(normalized)
+        logger.info(f"VNS: Added canary IP {normalized}")
     
     def add_canary_domain(self, domain: str):
         """Add a canary domain"""

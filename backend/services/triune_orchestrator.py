@@ -4,6 +4,8 @@ import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
+from backend.services.runtime_environment import gauntlet_bypass_enabled
+
 try:
     from backend.triune.metatron_ai import MetatronAIService
     from backend.triune.michael_ai import MichaelAIService
@@ -106,7 +108,7 @@ class TriuneOrchestrator:
 
         # Calibration and gauntlet sessions are measurement paths.
         # They must not be denied by ordinary triune routing.
-        if session_token in ("SOVEREIGN_GAUNTLET", "CALIBRATION_GAUNTLET"):
+        if gauntlet_bypass_enabled() and session_token in ("SOVEREIGN_GAUNTLET", "CALIBRATION_GAUNTLET"):
             return {
                 "final_verdict": "GRANT",
                 "harmony_score": 1.0,

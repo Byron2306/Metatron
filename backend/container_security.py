@@ -998,10 +998,18 @@ class FalcoIntegration:
     def _monitor_loop(self):
         """Background loop to process Falco alerts"""
         last_position = 0
+        last_file_identity = None
         
         while self._monitoring:
             try:
+                if not self._falco_available and FALCO_ALERTS_PATH.exists():
+                    self._falco_available = True
                 if self._falco_available and FALCO_ALERTS_PATH.exists():
+                    stat = FALCO_ALERTS_PATH.stat()
+                    file_identity = (stat.st_dev, stat.st_ino)
+                    if file_identity != last_file_identity or stat.st_size < last_position:
+                        last_position = 0
+                        last_file_identity = file_identity
                     with open(FALCO_ALERTS_PATH, 'r') as f:
                         f.seek(last_position)
                         new_alerts = f.read()

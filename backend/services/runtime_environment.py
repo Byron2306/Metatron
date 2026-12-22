@@ -26,3 +26,16 @@ def is_production_like() -> bool:
 def is_lab_like() -> bool:
     """Return True when the runtime is explicitly a local/demo/testing environment."""
     return current_environment() in LAB_ENVIRONMENTS
+
+
+def gauntlet_bypass_enabled() -> bool:
+    """Allow test-only authentication/council bypass only when explicitly opted in.
+
+    A magic request token is not a credential. This switch is honored only in an
+    explicit lab-like environment and never when strict or production security is on.
+    """
+    return (
+        os.environ.get("SERAPH_ALLOW_GAUNTLET_BYPASS", "false").strip().lower() in STRICT_TRUE_VALUES
+        and is_lab_like()
+        and not is_production_like()
+    )

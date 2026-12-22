@@ -149,6 +149,11 @@ services:
       - ./artifacts:/var/lib/seraph-ai/artifacts
       - zeek_logs:/usr/local/zeek/logs:ro
       - suricata_logs:/var/log/suricata:ro
+      - falco_data:/var/log/falco:ro
+      - osquery_logs:/var/log/osquery:ro
+      - ./yara_rules:/app/yara_rules:ro
+      - ./artifacts/integrations/yara:/var/lib/seraph-ai/artifacts/integrations/yara:ro
+      - ./artifacts/integrations/clamav:/var/lib/seraph-ai/artifacts/integrations/clamav:ro
       - ./backend:/app/backend:ro
       - ./frontend/public/downloads:/app/frontend/public/downloads:ro
       - ./scripts:/app/scripts:ro
@@ -441,8 +446,30 @@ services:
     command:
       - |
         set -e
-        echo "Updating Suricata rules via suricata-update..."
-        suricata-update --no-reload -o /var/lib/suricata/rules 2>&1 || true
+        RULE_ROOT=/var/lib/suricata/rules
+        mkdir -p "$$RULE_ROOT/versions"
+        STAGED="$$RULE_ROOT/versions/$$(date +%s)"
+        mkdir -p "$$STAGED"
+        echo "Downloading and validating staged Suricata rules..."
+        if suricata-update --no-reload -o "$$STAGED" \
+          && test -s "$$STAGED/suricata.rules" \
+          && suricata -T -c /etc/suricata/suricata.yaml \
+            --set default-rule-path="$$STAGED" \
+            --set rule-files[0]=suricata.rules; then
+          rm -f "$$RULE_ROOT/current.new"
+          ln -s "$$STAGED" "$$RULE_ROOT/current.new"
+          mv -Tf "$$RULE_ROOT/current.new" "$$RULE_ROOT/current"
+          # Prune older staged ruleset directories, keeping the last 5
+          ls -1dt "$$RULE_ROOT/versions"/* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+          echo "Validated staged rules promoted atomically."
+        else
+          rm -rf "$$STAGED"
+          if [ ! -L "$$RULE_ROOT/current" ]; then
+            echo "No valid previous Suricata ruleset available; refusing startup."
+            exit 1
+          fi
+          echo "Staged rules invalid/unavailable; retaining last-known-good ruleset."
+        fi
         CAPTURE_IFACE="${SURICATA_INTERFACE:-seraph-br0}"
         if ! ip link show "$$CAPTURE_IFACE" >/dev/null 2>&1; then
           if ip link show seraph-br0 >/dev/null 2>&1; then
@@ -456,11 +483,12 @@ services:
         fi
         echo "Starting Suricata on interface $${CAPTURE_IFACE}..."
         exec suricata -i "$$CAPTURE_IFACE" \
-          --set default-rule-path=/var/lib/suricata/rules \
+          --set default-rule-path=/var/lib/suricata/rules/current \
           --set rule-files[0]=suricata.rules \
           -l /var/log/suricata
     volumes:
       - suricata_logs:/var/log/suricata
+      - suricata_rules:/var/lib/suricata/rules
       - ./backend:/app/backend:ro
     profiles:
       - security
@@ -1211,6 +1239,8 @@ volumes:
   falco_data:
     driver: local
   suricata_logs:
+    driver: local
+  suricata_rules:
     driver: local
   arkime_raw:
     driver: local
