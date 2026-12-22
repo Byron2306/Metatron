@@ -22,6 +22,11 @@ class HoneyTokenType(str, Enum):
     JWT_TOKEN = "jwt_token"
     OAUTH_TOKEN = "oauth_token"
     WEBHOOK_URL = "webhook_url"
+    DNS_CANARY = "dns_canary"
+    HTTP_CANARY = "http_canary"
+    KUBECONFIG_CANARY = "kubeconfig_canary"
+    CLONED_DOC_CANARY = "cloned_doc_canary"
+    SQL_TRIGGER_CANARY = "sql_trigger_canary"
 
 @dataclass
 class HoneyToken:
@@ -131,6 +136,16 @@ class HoneyTokenManager:
             token_value = f"ya29.{secrets.token_urlsafe(40)}"
         elif token_type == HoneyTokenType.WEBHOOK_URL:
             token_value = f"https://hooks.internal.io/webhook/{secrets.token_urlsafe(24)}"
+        elif token_type == HoneyTokenType.DNS_CANARY:
+            token_value = f"{secrets.token_hex(10)}.canary.seraph.internal"
+        elif token_type == HoneyTokenType.HTTP_CANARY:
+            token_value = f"https://canary.seraph.internal/t/{secrets.token_urlsafe(18)}/beacon.gif"
+        elif token_type == HoneyTokenType.KUBECONFIG_CANARY:
+            token_value = f"kube-canary-{secrets.token_hex(16)}"
+        elif token_type == HoneyTokenType.CLONED_DOC_CANARY:
+            token_value = f"doc-canary-{secrets.token_hex(12)}.canary.seraph.internal"
+        elif token_type == HoneyTokenType.SQL_TRIGGER_CANARY:
+            token_value = f"sql_canary_trg_{secrets.token_hex(8)}"
         else:
             token_value = secrets.token_urlsafe(32)
         
@@ -318,6 +333,103 @@ class HoneyTokenManager:
             "by_type": by_type,
             "recent_accesses": recent_accesses,
             "available_types": [t.value for t in HoneyTokenType]
+        }
+
+
+    def generate_canary_artifact(self, token_id: str, *, include_value: bool = False) -> Dict[str, Any]:
+        """Generate a Thinkst-style Canarytoken deployment artifact (redacted by default)."""
+        token = self.tokens.get(token_id)
+        if not token:
+            raise ValueError(f"Token {token_id} not found")
+        val = token.token_value if include_value else (
+            token.token_value[:8] + "..." + token.token_value[-4:] if len(token.token_value) > 12 else "[REDACTED]"
+        )
+        t = token.token_type
+        if t == HoneyTokenType.DNS_CANARY:
+            artifact = {"format": "dns_hostname", "hostname": val, "trigger_hint": f"dig {val}"}
+        elif t == HoneyTokenType.HTTP_CANARY:
+            artifact = {"format": "http_beacon", "url": val, "html_snippet": f'<img src="{val}" width="1" height="1" />'}
+        elif t == HoneyTokenType.KUBECONFIG_CANARY:
+            artifact = {
+                "format": "kubeconfig_yaml",
+                "cluster": "seraph-prod-canary",
+                "token_ref": val,
+                "yaml_preview": chr(10).join([
+                    "apiVersion: v1",
+                    "kind: Config",
+                    "users:",
+                    "- name: canary",
+                    "  user:",
+                    f"    token: {val}",
+                ]),
+            }
+        elif t == HoneyTokenType.CLONED_DOC_CANARY:
+            artifact = {"format": "cloned_doc_watermark", "beacon_host": val, "location": token.location}
+        elif t == HoneyTokenType.SQL_TRIGGER_CANARY:
+            artifact = {
+                "format": "sql_trigger_ddl",
+                "trigger_name": val,
+                "ddl": f"CREATE TRIGGER {val} AFTER SELECT ON sensitive_secrets BEGIN INSERT INTO canary_audit VALUES (CURRENT_TIMESTAMP); END;",
+            }
+        else:
+            artifact = {"format": t.value, "token_ref": val, "location": token.location}
+        return {
+            "token_id": token.id,
+            "name": token.name,
+            "token_type": t.value,
+            "redacted": not include_value,
+            "artifact": artifact,
+        }
+
+    def trigger_canary_observation(
+        self,
+        token_id: str,
+        source_ip: str,
+        *,
+        user_agent: Optional[str] = None,
+        request_path: Optional[str] = None,
+        request_method: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+        entity_id: Optional[str] = None,
+        technique_id: str = "T1003",
+    ) -> Dict[str, Any]:
+        """Record canary trigger and emit a high-signal deception_only CanonicalObservation."""
+        access = self.record_access(
+            token_id=token_id,
+            source_ip=source_ip,
+            user_agent=user_agent,
+            request_path=request_path,
+            request_method=request_method,
+            headers=headers,
+        )
+        token = self.tokens[token_id]
+        from backend.services.observation_fabric import build_observation
+        obs = build_observation(
+            witness="seraph.thinkst_canary",
+            source_kind="deception",
+            source_event_type=f"canary.{token.token_type.value}",
+            source_event_id=access.id,
+            observed_at=access.accessed_at,
+            entity_refs=[entity_id or source_ip, token.id],
+            reconciliation_scope="deception_canary",
+            native_severity="high",
+            native_confidence=0.95,
+            provenance={"signal_origin": "deception_only", "corroborated": False, "canary_type": token.token_type.value},
+            payload={
+                "token_id": token.id,
+                "token_name": token.name,
+                "token_type": token.token_type.value,
+                "source_ip": source_ip,
+                "location": token.location,
+                "technique_id": technique_id,
+                "signal_origin": "deception_only",
+                "corroborated": False,
+                "access_id": access.id,
+            },
+        )
+        return {
+            "access": asdict(access),
+            "observation": obs.to_document(),
         }
 
 

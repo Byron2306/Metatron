@@ -73,6 +73,26 @@ class KillProcessTreeInput(ConnectorInputBase):
     pid: int = Field(..., ge=1)
 
 
+class UnblockIPInput(ConnectorInputBase):
+    ip_address: str = Field(..., min_length=3, max_length=64)
+    reason: str = Field(default="saga_compensation", max_length=256)
+
+
+class UnisolateHostInput(ConnectorInputBase):
+    host_id: str = Field(..., min_length=1, max_length=128)
+    reason: str = Field(default="saga_compensation", max_length=256)
+
+
+class RestoreFileInput(ConnectorInputBase):
+    file_path: str = Field(..., min_length=1, max_length=512)
+    reason: str = Field(default="saga_compensation", max_length=256)
+
+
+class EnableUserInput(ConnectorInputBase):
+    username: str = Field(..., min_length=1, max_length=128)
+    reason: str = Field(default="saga_compensation", max_length=256)
+
+
 class ConnectorReceipt(BaseModel):
     connector_name: str
     idempotency_key: str
@@ -120,6 +140,7 @@ class ConnectorSpec:
     timeout_seconds: float = 15.0
     max_retries: int = 2
     retry_backoff_seconds: float = 0.05
+    compensation_for: Optional[str] = None
     secret_key: Optional[str] = None
 
 

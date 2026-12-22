@@ -1,0 +1,326 @@
+{
+  "schema_version": "seraph.cedar_policy.v1",
+  "schema": {
+    "principal_types": [
+      "Principal",
+      "Role",
+      "MCPClient",
+      "Agent"
+    ],
+    "action_types": [
+      "observe",
+      "collect_forensics",
+      "capture_triage_bundle",
+      "capture_memory_snapshot",
+      "enable_enhanced_logging",
+      "snapshot_network_state",
+      "tag_session",
+      "deploy_decoy",
+      "engage_tarpit",
+      "feed_disinformation",
+      "rotate_credentials",
+      "lock_sensitive_resources",
+      "scan_endpoint",
+      "send_alert",
+      "create_ticket",
+      "invoke_ml_analysis",
+      "sync_threat_intel",
+      "quarantine_to_sandbox",
+      "block_ip",
+      "update_firewall",
+      "kill_process",
+      "kill_process_tree",
+      "quarantine_file",
+      "disable_user",
+      "isolate_host",
+      "isolate_endpoint",
+      "execute_containment_chain",
+      "unblock_ip",
+      "unisolate_host",
+      "restore_file",
+      "enable_user",
+      "mcp_read_tool",
+      "mcp_mutate_tool"
+    ],
+    "resource_types": [
+      "Host",
+      "HostGroup",
+      "IP",
+      "File",
+      "User",
+      "Tool",
+      "Case"
+    ],
+    "context_attributes": {
+      "signal_origin": "str",
+      "corroborated": "bool",
+      "human_approved": "bool",
+      "two_person_approved": "bool",
+      "blast_radius": "int",
+      "lease_valid": "bool",
+      "lease_id": "str",
+      "incident_mode": "str",
+      "evidence_confidence": "float",
+      "trust_state": "str"
+    }
+  },
+  "entity_groups": {
+    "HostGroup::control_plane": [
+      "lenovo-debian",
+      "debian",
+      "acer-verifier",
+      "localhost",
+      "127.0.0.1",
+      "::1",
+      "seraph-control-plane"
+    ],
+    "HostGroup::managed_endpoints": [
+      "endpoint-01",
+      "endpoint-02",
+      "workstation-alpha",
+      "workstation-beta",
+      "dmz-web-01",
+      "lab-sandbox-01"
+    ],
+    "Role::TriuneGovernance": [
+      "triune_orchestrator",
+      "governance_executor",
+      "seraph_engine",
+      "soar_engine"
+    ],
+    "Role::SOCAnalyst": [
+      "analyst",
+      "byron",
+      "soc_lead",
+      "incident_commander"
+    ],
+    "Role::MCPDelegated": [
+      "mcp_client",
+      "mcp_agent",
+      "delegated_agent"
+    ]
+  },
+  "policies": [
+    {
+      "id": "forbid_deception_only_destructive",
+      "effect": "forbid",
+      "description": "Hard invariant: deception-only signals cannot authorize destructive actions without corroboration or explicit human approval",
+      "principal": "*",
+      "actions": [
+        "isolate_host",
+        "isolate_endpoint",
+        "block_ip",
+        "kill_process",
+        "kill_process_tree",
+        "quarantine_file",
+        "disable_user",
+        "execute_containment_chain",
+        "update_firewall"
+      ],
+      "resource": "*",
+      "when": {
+        "all": [
+          {
+            "attr": "signal_origin",
+            "op": "==",
+            "value": "deception_only"
+          },
+          {
+            "attr": "corroborated",
+            "op": "==",
+            "value": false
+          },
+          {
+            "attr": "human_approved",
+            "op": "==",
+            "value": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "forbid_control_plane_self_isolation",
+      "effect": "forbid",
+      "description": "Hard invariant: control-plane nodes can NEVER be isolated",
+      "principal": "*",
+      "actions": [
+        "isolate_host",
+        "isolate_endpoint"
+      ],
+      "resource_in_group": "HostGroup::control_plane",
+      "when": {}
+    },
+    {
+      "id": "forbid_mcp_unleased_mutation",
+      "effect": "forbid",
+      "description": "Hard invariant: MCP delegated principals cannot run mutating actions without a valid capability lease",
+      "principal_in_group": "Role::MCPDelegated",
+      "actions": [
+        "mcp_mutate_tool",
+        "block_ip",
+        "isolate_host",
+        "isolate_endpoint",
+        "kill_process",
+        "kill_process_tree",
+        "quarantine_file",
+        "disable_user"
+      ],
+      "resource": "*",
+      "when": {
+        "all": [
+          {
+            "attr": "lease_valid",
+            "op": "==",
+            "value": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "permit_triune_observe_and_triage",
+      "effect": "permit",
+      "description": "Triune governance and SOC analysts may execute non-destructive observation, triage, and deception telemetry",
+      "principal_in_groups": [
+        "Role::TriuneGovernance",
+        "Role::SOCAnalyst"
+      ],
+      "actions": [
+        "observe",
+        "collect_forensics",
+        "capture_triage_bundle",
+        "capture_memory_snapshot",
+        "enable_enhanced_logging",
+        "snapshot_network_state",
+        "tag_session",
+        "deploy_decoy",
+        "engage_tarpit",
+        "feed_disinformation",
+        "scan_endpoint",
+        "send_alert",
+        "create_ticket",
+        "invoke_ml_analysis",
+        "sync_threat_intel",
+        "quarantine_to_sandbox",
+        "lock_sensitive_resources",
+        "rotate_credentials"
+      ],
+      "resource": "*",
+      "when": {}
+    },
+    {
+      "id": "permit_triune_isolate_managed_two_person",
+      "effect": "permit",
+      "description": "Isolating a managed endpoint requires two-person approval and blast_radius <= 1",
+      "principal_in_groups": [
+        "Role::TriuneGovernance",
+        "Role::SOCAnalyst"
+      ],
+      "actions": [
+        "isolate_host",
+        "isolate_endpoint"
+      ],
+      "resource_in_group": "HostGroup::managed_endpoints",
+      "when": {
+        "all": [
+          {
+            "attr": "two_person_approved",
+            "op": "==",
+            "value": true
+          },
+          {
+            "attr": "blast_radius",
+            "op": "<=",
+            "value": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "permit_triune_bounded_containment",
+      "effect": "permit",
+      "description": "Bounded containment actions permitted for Triune/SOC when corroborated or human-approved within blast radius",
+      "principal_in_groups": [
+        "Role::TriuneGovernance",
+        "Role::SOCAnalyst"
+      ],
+      "actions": [
+        "block_ip",
+        "update_firewall",
+        "kill_process",
+        "kill_process_tree",
+        "quarantine_file",
+        "disable_user",
+        "unblock_ip",
+        "unisolate_host",
+        "restore_file",
+        "enable_user"
+      ],
+      "resource": "*",
+      "when": {
+        "all": [
+          {
+            "attr": "blast_radius",
+            "op": "<=",
+            "value": 10
+          }
+        ],
+        "any": [
+          {
+            "attr": "corroborated",
+            "op": "==",
+            "value": true
+          },
+          {
+            "attr": "human_approved",
+            "op": "==",
+            "value": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "permit_mcp_read_always",
+      "effect": "permit",
+      "description": "MCP delegated clients may invoke read-only tools",
+      "principal_in_group": "Role::MCPDelegated",
+      "actions": [
+        "mcp_read_tool",
+        "observe",
+        "collect_forensics"
+      ],
+      "resource": "*",
+      "when": {}
+    },
+    {
+      "id": "permit_mcp_leased_mutation",
+      "effect": "permit",
+      "description": "MCP delegated clients may invoke bounded mutating tools only with a valid capability lease and human approval",
+      "principal_in_group": "Role::MCPDelegated",
+      "actions": [
+        "mcp_mutate_tool",
+        "block_ip",
+        "quarantine_file"
+      ],
+      "resource": "*",
+      "when": {
+        "all": [
+          {
+            "attr": "lease_valid",
+            "op": "==",
+            "value": true
+          },
+          {
+            "attr": "human_approved",
+            "op": "==",
+            "value": true
+          },
+          {
+            "attr": "blast_radius",
+            "op": "<=",
+            "value": 3
+          }
+        ]
+      }
+    }
+  ]
+}

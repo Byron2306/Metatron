@@ -131,6 +131,13 @@ async def build_technique_evidence_graph(db, technique_id: str) -> dict[str, Any
         or doc.get("attributes", {}).get("observation_id") in canonical_ids
     ]
 
+    d3fend_info: Dict[str, Any] = {"digital_artifact": None, "countermeasures": []}
+    try:
+        from backend.services.mitre_d3fend import get_d3fend_for_attack
+        d3fend_info = get_d3fend_for_attack(technique_id)
+    except Exception:
+        pass
+
     return {
         "schema": "seraph.evidence_graph.technique.v1",
         "technique_id": technique_id,
@@ -148,4 +155,6 @@ async def build_technique_evidence_graph(db, technique_id: str) -> dict[str, Any
         },
         "world_events": events,
         "world_entities": entities,
+        "d3fend_digital_artifact": d3fend_info.get("digital_artifact"),
+        "d3fend_countermeasures": list(d3fend_info.get("countermeasures") or []),
     }

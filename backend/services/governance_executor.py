@@ -2827,6 +2827,17 @@ class GovernanceExecutorService:
             return {"outcome": "failed", "reason": "token_operation_exception"}
 
 
+    async def submit_governed_workflow(self, **kwargs) -> Dict[str, Any]:
+        """Submit a governed response onto the event-sourced Signal-driven durable workflow engine."""
+        from backend.services.durable_workflow import durable_workflow_engine
+        return await durable_workflow_engine.start_workflow(**kwargs)
+
+    async def signal_governed_workflow(self, workflow_id: str, signal_name: str, **kwargs) -> Dict[str, Any]:
+        """Deliver a durable approval/reject/cancel Signal to a waiting governed workflow."""
+        from backend.services.durable_workflow import durable_workflow_engine
+        return await durable_workflow_engine.deliver_signal(workflow_id, signal_name, **kwargs)
+
+
 def _executor_enabled() -> bool:
     return os.environ.get("GOVERNANCE_EXECUTOR_ENABLED", "true").strip().lower() in {
         "1",

@@ -1570,6 +1570,17 @@ class SOAREngine:
         return True
     
 
+    @staticmethod
+    def get_d3fend_mapping(action: Any) -> Optional[Dict[str, Any]]:
+        """Return pinned MITRE D3FEND countermeasure metadata for a PlaybookAction."""
+        from backend.services.mitre_d3fend import get_d3fend_for_playbook_action
+        return get_d3fend_for_playbook_action(action)
+
+    async def execute_durable_workflow(self, **kwargs) -> Dict[str, Any]:
+        """Run a governed SOAR response through the Temporal-style durable workflow engine."""
+        from backend.services.durable_workflow import durable_workflow_engine
+        return await durable_workflow_engine.start_workflow(**kwargs)
+
     async def execute_typed_connector(
         self,
         connector_name: str,
