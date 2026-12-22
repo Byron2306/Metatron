@@ -416,6 +416,35 @@ class PolicyEngine:
                 "Deception-only signal cannot directly authorize destructive response without non-deception corroboration or explicit human approval",
             )
 
+        # Cedar PARC forbid-overrides-permit hard invariants (control-plane protection, deception-only guard)
+        try:
+            from backend.services.cedar_policy import CedarAuthorizationRequest, cedar_policy_evaluator
+            cedar_ctx = {
+                "signal_origin": "deception_only" if is_deception_only else "sensor",
+                "corroborated": bool(corroborated),
+                "human_approved": bool(human_approved),
+                "blast_radius": len(targets),
+                "evidence_confidence": float(evidence_confidence),
+                "incident_mode": str(incident_mode),
+                "trust_state": str(trust_state),
+            }
+            for target_res in targets:
+                cedar_dec = cedar_policy_evaluator.authorize(
+                    CedarAuthorizationRequest(
+                        principal=principal,
+                        action=action,
+                        resource=target_res,
+                        context=cedar_ctx,
+                    )
+                )
+                if cedar_dec.effect == "forbid":
+                    return self._deny_decision(
+                        decision_id, timestamp, principal, action, self._get_action_category(action), targets,
+                        cedar_dec.reason,
+                    )
+        except Exception as cedar_exc:
+            logger.warning("Cedar policy invariant check warning: %s", cedar_exc)
+
         # Optional OPA HTTP evaluation (fails closed on error/unavailability)
         opa_ok, opa_msg = self._evaluate_opa_adapter(
             {

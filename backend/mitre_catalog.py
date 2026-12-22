@@ -140,3 +140,15 @@ def load_mitre_catalog_totals() -> Dict[str, Any]:
         "source_digest_valid": digest_valid,
         "release_pinned": release_pinned,
     }
+
+
+def load_mitre_d3fend_pin() -> Dict[str, Any]:
+    """Load and verify the repo-tracked MITRE D3FEND defensive ontology pin."""
+    from backend.services.mitre_d3fend import load_d3fend_pin
+    return load_d3fend_pin()
+
+
+def verify_mitre_d3fend_pin() -> Dict[str, Any]:
+    """Return SHA-256 verification status for the pinned MITRE D3FEND ontology."""
+    from backend.services.mitre_d3fend import verify_d3fend_pin
+    return verify_d3fend_pin()

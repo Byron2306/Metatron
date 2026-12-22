@@ -2710,3 +2710,26 @@ def tag_mcp_event_with_atlas(tool_name: str, payload_text: str = "", *, denied: 
         "atlas_catalog_sha256": meta["catalog_sha256"],
         "atlas_techniques": techniques,
     }
+
+
+def authorize_delegated_tool_call(
+    *,
+    principal: str,
+    action: str,
+    resource: str,
+    lease_valid: bool,
+    lease_id: str = "",
+    human_approved: bool = False,
+    blast_radius: int = 1,
+):
+    """Authorize an MCP delegated tool invocation via Cedar PARC + capability lease context."""
+    from backend.services.cedar_policy import evaluate_mcp_delegated_authority
+    return evaluate_mcp_delegated_authority(
+        principal=principal,
+        action=action,
+        resource=resource,
+        lease_valid=lease_valid,
+        lease_id=lease_id,
+        human_approved=human_approved,
+        blast_radius=blast_radius,
+    )

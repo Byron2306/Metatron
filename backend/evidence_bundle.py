@@ -2700,6 +2700,20 @@ class EvidenceBundleManager:
             tvr_record.setdefault("atlas_catalog_sha256", atlas_meta["catalog_sha256"])
         except Exception:
             pass
+        d3fend_meta: Dict[str, Any] = {}
+        try:
+            from backend.services.mitre_d3fend import get_d3fend_pin_metadata, get_d3fend_for_attack
+            d3fend_meta = get_d3fend_pin_metadata()
+            tvr_record.setdefault("d3fend_release", d3fend_meta["d3fend_release"])
+            tvr_record.setdefault("d3fend_ontology_sha256", d3fend_meta["ontology_sha256"])
+            if not tvr_record.get("d3fend_countermeasures"):
+                d3_resolved = get_d3fend_for_attack(technique_id)
+                tvr_record["d3fend_countermeasures"] = [
+                    {"d3fend_id": c["d3fend_id"], "tactic": c["tactic"], "digital_artifact": d3_resolved.get("digital_artifact")}
+                    for c in d3_resolved.get("countermeasures") or []
+                ]
+        except Exception:
+            pass
 
         # --- tvr.json (full canonical record) ---
         (tvr_dir / "tvr.json").write_text(
@@ -2749,6 +2763,9 @@ class EvidenceBundleManager:
                 "atlas_release": atlas_meta.get("atlas_release"),
                 "atlas_catalog_sha256": atlas_meta.get("catalog_sha256"),
                 "atlas_techniques": list(tvr_record.get("atlas_techniques") or []),
+                "d3fend_release": d3fend_meta.get("d3fend_release"),
+                "d3fend_ontology_sha256": d3fend_meta.get("ontology_sha256"),
+                "d3fend_countermeasures": list(tvr_record.get("d3fend_countermeasures") or []),
                 "trace_id": str(tvr_record.get("trace_id") or ""),
                 "parent_links": parent_links,
                 "stage_links": stage_links,
@@ -2854,6 +2871,8 @@ class EvidenceBundleManager:
                     result["parent_links_verified"] = bool(link_check.get("valid"))
                     result["trace_id"] = pred.get("trace_id", "")
                     result["atlas_release"] = pred.get("atlas_release")
+                    result["d3fend_release"] = pred.get("d3fend_release")
+                    result["d3fend_countermeasures"] = list(pred.get("d3fend_countermeasures") or [])
                     if not link_check.get("valid"):
                         result["valid"] = False
                         result["reason"] = f"parent_link_chain_invalid:{link_check.get('reason')}"
