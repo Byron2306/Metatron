@@ -2694,3 +2694,19 @@ class MCPServer:
 
 # Global singleton
 mcp_server = MCPServer()
+
+
+def tag_mcp_event_with_atlas(tool_name: str, payload_text: str = "", *, denied: bool = False) -> dict:
+    """Tag an MCP tool invocation or denial with pinned MITRE ATLAS AML.T* techniques."""
+    from backend.services.mitre_atlas import classify_ai_threat_atlas, get_atlas_pin_metadata
+    meta = get_atlas_pin_metadata()
+    techniques = classify_ai_threat_atlas(
+        payload_text,
+        tool_name=tool_name,
+        event_type="mcp_tool_denied" if denied else "mcp_tool_call",
+    )
+    return {
+        "atlas_release": meta["atlas_release"],
+        "atlas_catalog_sha256": meta["catalog_sha256"],
+        "atlas_techniques": techniques,
+    }

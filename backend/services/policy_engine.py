@@ -65,6 +65,8 @@ class PolicyDecision:
     decision_hash: str
     policy_version: str = "seraph-response-policy-v1.0.0"
     policy_bundle_sha256: str = ""
+    trace_id: str = ""
+    traceparent: str = ""
 
 
 @dataclass
@@ -497,24 +499,37 @@ class PolicyEngine:
         # Build decision
         perms = self.action_permissions[category]
         
-        decision = PolicyDecision(
-            decision_id=decision_id,
-            timestamp=timestamp,
-            principal=principal,
-            action=action,
-            action_category=category,
-            targets=targets,
-            permitted=True,
-            approval_tier=base_tier,
-            denial_reason=None,
-            allowed_scopes=[category.value],
-            rate_limit=perms["rate_limit"],
-            blast_radius_cap=perms["blast_radius_cap"],
-            ttl_seconds=perms["ttl_seconds"],
-            decision_hash="",
-            policy_version=getattr(self, "policy_version", "unknown"),
-            policy_bundle_sha256=getattr(self, "policy_bundle_sha256", ""),
-        )
+        from backend.services.otel_tracing import seraph_tracer
+        with seraph_tracer.start_span(
+            "policy_engine.evaluate",
+            stage="policy",
+            attributes={
+                "seraph.decision_id": decision_id,
+                "seraph.policy_bundle_sha256": getattr(self, "policy_bundle_sha256", ""),
+                "seraph.approval_tier": base_tier.value,
+                "seraph.action": action,
+            },
+        ) as (trace_ctx, _span_attrs):
+            decision = PolicyDecision(
+                decision_id=decision_id,
+                timestamp=timestamp,
+                principal=principal,
+                action=action,
+                action_category=category,
+                targets=targets,
+                permitted=True,
+                approval_tier=base_tier,
+                denial_reason=None,
+                allowed_scopes=[category.value],
+                rate_limit=perms["rate_limit"],
+                blast_radius_cap=perms["blast_radius_cap"],
+                ttl_seconds=perms["ttl_seconds"],
+                decision_hash="",
+                policy_version=getattr(self, "policy_version", "unknown"),
+                policy_bundle_sha256=getattr(self, "policy_bundle_sha256", ""),
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+            )
         
         # Compute decision hash for audit
         decision.decision_hash = self._hash_decision(decision)
@@ -549,6 +564,8 @@ class PolicyEngine:
             decision_hash="",
             policy_version=getattr(self, "policy_version", "unknown"),
             policy_bundle_sha256=getattr(self, "policy_bundle_sha256", ""),
+            trace_id=_active_trace_id(),
+            traceparent=_active_traceparent(),
         )
         
         decision.decision_hash = self._hash_decision(decision)
@@ -637,3 +654,19 @@ class PolicyEngine:
 
 # Global singleton
 policy_engine = PolicyEngine()
+
+
+def _active_trace_id() -> str:
+    try:
+        from backend.services.otel_tracing import current_trace_id
+        return current_trace_id()
+    except Exception:
+        return ""
+
+
+def _active_traceparent() -> str:
+    try:
+        from backend.services.otel_tracing import current_traceparent
+        return current_traceparent()
+    except Exception:
+        return ""

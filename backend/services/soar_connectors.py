@@ -84,6 +84,9 @@ class ConnectorReceipt(BaseModel):
     output: Dict[str, Any] = Field(default_factory=dict)
     error: Optional[str] = None
     executed_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    trace_id: Optional[str] = None
+    span_id: Optional[str] = None
+    traceparent: Optional[str] = None
 
 
 class IdempotencyStore:
@@ -163,6 +166,42 @@ class SOARConnectorRegistry:
         *,
         idempotency_key: Optional[str] = None,
         db: Any = None,
+        traceparent: Optional[str] = None,
+    ) -> ConnectorReceipt:
+        from backend.services.otel_tracing import seraph_tracer
+        with seraph_tracer.start_span(
+            f"soar.connector.{connector_name}",
+            stage="execute",
+            parent_traceparent=traceparent,
+            carrier=payload if isinstance(payload, dict) else None,
+            attributes={
+                "seraph.action": connector_name,
+                "seraph.idempotency_key": idempotency_key or "",
+            },
+        ) as (trace_ctx, span_attrs):
+            receipt = await self._execute_traced(
+                connector_name,
+                payload,
+                idempotency_key=idempotency_key,
+                db=db,
+                trace_ctx=trace_ctx,
+            )
+            if not receipt.trace_id:
+                receipt.trace_id = trace_ctx.trace_id
+                receipt.span_id = trace_ctx.span_id
+                receipt.traceparent = trace_ctx.traceparent
+            span_attrs["seraph.idempotency_key"] = receipt.idempotency_key
+            span_attrs["seraph.status"] = receipt.status
+            return receipt
+
+    async def _execute_traced(
+        self,
+        connector_name: str,
+        payload: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        db: Any = None,
+        trace_ctx: Any = None,
     ) -> ConnectorReceipt:
         spec = self._connectors.get(connector_name)
         idem_key = self.compute_idempotency_key(connector_name, payload, idempotency_key)
@@ -218,6 +257,9 @@ class SOARConnectorRegistry:
                     attempts=attempts,
                     duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
                     output=sanitized_out,
+                    trace_id=trace_ctx.trace_id if trace_ctx else None,
+                    span_id=trace_ctx.span_id if trace_ctx else None,
+                    traceparent=trace_ctx.traceparent if trace_ctx else None,
                 )
                 await self.idempotency_store.put(idem_key, receipt.model_dump(), db=db)
                 return receipt

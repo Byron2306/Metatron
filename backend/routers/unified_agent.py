@@ -1647,6 +1647,11 @@ async def _dispatch_agent_command(
         "issued_by": issued_by,
     }
 
+    try:
+        from backend.services.otel_tracing import inject_trace_context
+        inject_trace_context(command_data)
+    except Exception:
+        pass
     sent = await agent_ws_manager.send_command(agent_id, command_data)
     await db.agent_commands.insert_one({
         **command_data,

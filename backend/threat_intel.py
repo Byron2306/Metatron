@@ -19,7 +19,10 @@ Provides IOC (Indicators of Compromise) matching against:
 import os
 import json
 import asyncio
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 import hashlib
 import logging
 from datetime import datetime, timezone, timedelta
@@ -65,9 +68,79 @@ class ThreatLevel(Enum):
     HIGH = "high"
     CRITICAL = "critical"
 
+import ipaddress as _ipaddress
+
+# MISP-style per-IOC-type quantitative decay defaults: (lifetime_days, decay_speed)
+# Fast decay for ephemeral IPs/domains, slow decay for immutable file hashes.
+IOC_DECAY_DEFAULTS: Dict[str, tuple[float, float]] = {
+    "ip": (14.0, 2.5),
+    "domain": (30.0, 2.0),
+    "url": (21.0, 2.2),
+    "md5": (365.0, 1.2),
+    "sha1": (365.0, 1.2),
+    "sha256": (365.0, 1.2),
+    "email": (60.0, 1.8),
+}
+
+# Built-in curated warninglists (RFC1918, Tailscale CGNAT, Acer verifier, loopback, public DNS, core CDNs)
+_WARNINGLIST_IP_NETS: List[tuple[str, Any]] = [
+    ("rfc1918_10", _ipaddress.ip_network("10.0.0.0/8")),
+    ("rfc1918_172", _ipaddress.ip_network("172.16.0.0/12")),
+    ("rfc1918_192", _ipaddress.ip_network("192.168.0.0/16")),
+    ("loopback_v4", _ipaddress.ip_network("127.0.0.0/8")),
+    ("loopback_v6", _ipaddress.ip_network("::1/128")),
+    ("link_local_v4", _ipaddress.ip_network("169.254.0.0/16")),
+    ("tailscale_cgnat", _ipaddress.ip_network("100.64.0.0/10")),
+    ("trusted_verifier_acer", _ipaddress.ip_network("100.100.171.61/32")),
+    ("public_dns_cloudflare", _ipaddress.ip_network("1.1.1.1/32")),
+    ("public_dns_cloudflare_alt", _ipaddress.ip_network("1.0.0.1/32")),
+    ("public_dns_google", _ipaddress.ip_network("8.8.8.8/32")),
+    ("public_dns_google_alt", _ipaddress.ip_network("8.8.4.4/32")),
+    ("public_dns_quad9", _ipaddress.ip_network("9.9.9.9/32")),
+]
+
+_WARNINGLIST_DOMAINS: Dict[str, str] = {
+    "localhost": "loopback_domain",
+    "cloudflare.com": "major_cdn_cloudflare",
+    "one.one.one.one": "public_dns_cloudflare",
+    "dns.google": "public_dns_google",
+    "google.com": "major_provider_google",
+    "googleapis.com": "major_provider_google",
+    "github.com": "major_provider_github",
+    "tailscale.com": "trusted_tailscale_infra",
+}
+
+
+def warninglist_matches(ioc_type: str, value: str) -> Optional[str]:
+    """Return warninglist name if the IOC is protected against self-DoS, else None."""
+    val = str(value or "").strip().lower()
+    if not val:
+        return None
+    kind = str(ioc_type or "").strip().lower()
+    if kind == "ip" or not kind:
+        try:
+            ip_obj = _ipaddress.ip_address(val)
+            if str(ip_obj) == "100.100.171.61":
+                return "trusted_verifier_acer"
+            for wl_name, net in _WARNINGLIST_IP_NETS:
+                if ip_obj.version == net.version and ip_obj in net:
+                    return wl_name
+        except ValueError:
+            pass
+    if kind in {"domain", "url", ""}:
+        host = val
+        if "://" in host:
+            host = host.split("://", 1)[1]
+        host = host.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+        for dom, wl_name in _WARNINGLIST_DOMAINS.items():
+            if host == dom or host.endswith("." + dom):
+                return wl_name
+    return None
+
+
 @dataclass
 class ThreatIndicator:
-    """Represents a single threat indicator (IOC)"""
+    """Represents a single threat indicator (IOC) with MISP decaying & sighting state"""
     ioc_type: str
     value: str
     threat_level: str
@@ -81,6 +154,61 @@ class ThreatIndicator:
     source_version: Optional[str] = None
     source_digest: Optional[str] = None
     valid_until: Optional[str] = None
+    base_score: float = 100.0
+    lifetime_days: Optional[float] = None
+    decay_speed: Optional[float] = None
+    revoked: bool = False
+    revoked_reason: Optional[str] = None
+    revoked_at: Optional[str] = None
+    positive_sightings: int = 0
+    false_positive_sightings: int = 0
+    expired_sighting_count: int = 0
+
+    def __post_init__(self):
+        default_life, default_speed = IOC_DECAY_DEFAULTS.get(str(self.ioc_type).lower(), (30.0, 2.0))
+        if self.lifetime_days is None:
+            self.lifetime_days = default_life
+        if self.decay_speed is None:
+            self.decay_speed = default_speed
+
+
+def effective_ioc_score(ind: ThreatIndicator, now: Optional[datetime] = None) -> float:
+    """Compute MISP quantitative decayed IOC score (0.0 blocks matching and SOAR)."""
+    if ind.revoked or ind.expired_sighting_count > 0:
+        return 0.0
+    if warninglist_matches(ind.ioc_type, ind.value):
+        return 0.0
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    if ind.valid_until:
+        try:
+            exp = datetime.fromisoformat(ind.valid_until.replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if current > exp:
+                return 0.0
+        except ValueError:
+            return 0.0
+
+    ref_ts = ind.last_seen or ind.first_seen
+    age_days = 0.0
+    if ref_ts:
+        try:
+            seen_dt = datetime.fromisoformat(ref_ts.replace("Z", "+00:00"))
+            if seen_dt.tzinfo is None:
+                seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (current - seen_dt).total_seconds() / 86400.0)
+        except ValueError:
+            age_days = 0.0
+
+    lifetime = float(ind.lifetime_days or 30.0)
+    decay_speed = max(0.1, float(ind.decay_speed or 2.0))
+    if lifetime <= 0.0 or age_days >= lifetime:
+        return 0.0
+    score = float(ind.base_score) * (1.0 - (age_days / lifetime) ** (1.0 / decay_speed))
+    return round(max(0.0, score - (int(ind.false_positive_sightings) * 25.0)), 4)
+
 
 @dataclass
 class ThreatMatch:
@@ -91,6 +219,8 @@ class ThreatMatch:
     query_type: str = ""
     matched_at: str = ""
     feed_health: Dict[str, str] = field(default_factory=dict)
+    effective_score: float = 0.0
+    warninglist_hit: Optional[str] = None
 
 # =============================================================================
 # THREAT INTELLIGENCE FEEDS
@@ -146,10 +276,12 @@ class ThreatIntelFeed:
         return current > exp
 
     def check(self, ioc_type: str, value: str, *, now: Optional[datetime] = None) -> Optional[ThreatIndicator]:
-        """Check indicator only when feed is fresh and the indicator's valid_until has not expired."""
+        """Check indicator only when feed is fresh, not warninglisted, not revoked, and decayed score > 0."""
         if self.is_stale(now=now):
             return None
         val = value.lower().strip()
+        if warninglist_matches(ioc_type, val):
+            return None
         if val in self.indicators.get(ioc_type, set()):
             indicator = self.indicator_details.get(val)
             if indicator is None:
@@ -162,6 +294,8 @@ class ThreatIntelFeed:
                     source_digest=self.source_digest,
                 )
             if self._is_indicator_expired(indicator, now=now):
+                return None
+            if effective_ioc_score(indicator, now=now) <= 0.0:
                 return None
             return indicator
         return None
@@ -502,10 +636,24 @@ class ThreatIntelManager:
             return self.match_cache[cache_key]
         
         feed_health = {fname: f.health_status() for fname, f in self.feeds.items()}
-        # Check all fresh feeds (stale feeds and expired IOCs refuse matches)
+        wl_hit = warninglist_matches(ioc_type, value)
+        if wl_hit:
+            return ThreatMatch(
+                matched=False,
+                query_value=value,
+                query_type=ioc_type,
+                matched_at=datetime.now(timezone.utc).isoformat(),
+                feed_health=feed_health,
+                effective_score=0.0,
+                warninglist_hit=wl_hit,
+            )
+        # Check all fresh feeds (stale feeds, warninglisted, revoked, and decayed IOCs refuse matches)
         for feed_name, feed in self.feeds.items():
             indicator = feed.check(ioc_type, value)
             if indicator:
+                eff_score = effective_ioc_score(indicator)
+                if eff_score <= 0.0:
+                    continue
                 match = ThreatMatch(
                     matched=True,
                     indicator=indicator,
@@ -513,6 +661,7 @@ class ThreatIntelManager:
                     query_type=ioc_type,
                     matched_at=datetime.now(timezone.utc).isoformat(),
                     feed_health=feed_health,
+                    effective_score=eff_score,
                 )
                 self.match_cache[cache_key] = match
                 return match
@@ -542,6 +691,93 @@ class ThreatIntelManager:
         
         return match
     
+
+    async def record_sighting(
+        self,
+        value: str,
+        sighting_type: int,
+        *,
+        ioc_type: Optional[str] = None,
+        source: str = "analyst",
+        reason: str = "",
+        now: Optional[datetime] = None,
+        db: Any = None,
+    ) -> Dict[str, Any]:
+        """Record a MISP-typed sighting (0=positive, 1=false-positive, 2=expiration soft-withdrawal).
+        Never hard-deletes expired indicators; audits every withdrawal into observation_fabric.
+        """
+        if sighting_type not in (0, 1, 2):
+            raise ValueError("sighting_type must be 0 (positive), 1 (false-positive), or 2 (expiration)")
+        val = value.strip().lower()
+        kind = ioc_type or self._detect_ioc_type(val)
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        ts_iso = current.isoformat()
+
+        updated: List[ThreatIndicator] = []
+        for feed in self.feeds.values():
+            ind = feed.indicator_details.get(val)
+            if ind is None and val in feed.indicators.get(kind, set()):
+                ind = ThreatIndicator(ioc_type=kind, value=val, threat_level="medium", source=feed.name)
+                feed.indicator_details[val] = ind
+            if ind is None:
+                continue
+            if sighting_type == 0:
+                ind.positive_sightings += 1
+                ind.last_seen = ts_iso
+            elif sighting_type == 1:
+                ind.false_positive_sightings += 1
+            elif sighting_type == 2:
+                ind.expired_sighting_count += 1
+                ind.revoked = True
+                ind.revoked_reason = reason or "expiration_sighting"
+                ind.revoked_at = ts_iso
+            updated.append(ind)
+
+        self.match_cache.pop(f"{kind}:{val}", None)
+
+        effective = max((effective_ioc_score(i, now=current) for i in updated), default=0.0)
+        withdrawal_obs_id = None
+        target_db = db if db is not None else self._db
+        if sighting_type == 2 and target_db is not None:
+            try:
+                from backend.services.observation_fabric import build_observation
+                obs = build_observation(
+                    witness="seraph-threat-intel",
+                    source_kind="threat_intel",
+                    source_event_type="ioc_withdrawal",
+                    source_event_id=f"withdraw-{kind}-{val}-{int(current.timestamp())}",
+                    observed_at=ts_iso,
+                    entity_refs=[val],
+                    reconciliation_scope="threat_intel",
+                    native_severity="info",
+                    payload={
+                        "ioc_type": kind,
+                        "value": val,
+                        "sighting_type": 2,
+                        "revoked_reason": reason or "expiration_sighting",
+                        "source": source,
+                        "timestamp_desc": "Indicator Withdrawal",
+                        "message": f"Soft-withdrew IOC {kind}:{val} ({reason or 'expiration_sighting'})",
+                    },
+                )
+                withdrawal_obs_id = obs.observation_id
+                await target_db.canonical_observations.insert_one(obs.to_document())
+            except Exception as exc:
+                logger.warning("Failed to audit IOC withdrawal into observation_fabric: %s", exc)
+
+        return {
+            "value": val,
+            "ioc_type": kind,
+            "sighting_type": sighting_type,
+            "updated_count": len(updated),
+            "effective_score": effective,
+            "revoked": sighting_type == 2,
+            "withdrawal_observation_id": withdrawal_obs_id,
+            "recorded_at": ts_iso,
+        }
+
     def check_bulk(self, values: List[str], ioc_type: Optional[str] = None) -> List[ThreatMatch]:
         """Check multiple values at once"""
         return [self.check_indicator(v, ioc_type) for v in values]

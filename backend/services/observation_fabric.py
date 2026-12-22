@@ -7,7 +7,11 @@ import hashlib
 import json
 import logging
 from typing import Any
-from pymongo.errors import DuplicateKeyError
+try:
+    from pymongo.errors import DuplicateKeyError
+except ImportError:
+    class DuplicateKeyError(Exception):
+        pass
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +57,8 @@ class CanonicalObservation:
     evidence_digest: str
     payload: dict[str, Any]
     promotion_state: str = "pending"
+    trace_id: str | None = None
+    traceparent: str | None = None
 
     def to_document(self) -> dict[str, Any]:
         return asdict(self)
@@ -63,7 +69,9 @@ def build_observation(*, witness: str, source_kind: str, source_event_type: str,
                       entity_refs: list[str] | None = None,
                       reconciliation_scope: str = "network_alert",
                       native_severity: Any = None, native_confidence: Any = None,
-                      provenance: Any = None) -> CanonicalObservation:
+                      provenance: Any = None,
+                      trace_id: str | None = None,
+                      traceparent: str | None = None) -> CanonicalObservation:
     for name, value in (("witness", witness), ("source_event_type", source_event_type),
                         ("source_event_id", source_event_id)):
         if not isinstance(value, str) or not value.strip():
@@ -80,6 +88,8 @@ def build_observation(*, witness: str, source_kind: str, source_event_type: str,
         native_severity=native_severity, native_confidence=native_confidence,
         provenance=provenance, evidence_digest=digest,
         payload=json.loads(canonical_json(payload)),
+        trace_id=trace_id or _active_trace_id(),
+        traceparent=traceparent or _active_traceparent(),
     )
 
 
@@ -533,3 +543,19 @@ class WorldObservationProjector:
         await self._finish(observation, "promoted", "emitted")
         return {"projected": True, "event_id": existing["id"],
                 "triune_triggered": bool(existing.get("triune_triggered"))}
+
+
+def _active_trace_id() -> str | None:
+    try:
+        from backend.services.otel_tracing import current_trace_id
+        return current_trace_id() or None
+    except Exception:
+        return None
+
+
+def _active_traceparent() -> str | None:
+    try:
+        from backend.services.otel_tracing import current_traceparent
+        return current_traceparent() or None
+    except Exception:
+        return None
