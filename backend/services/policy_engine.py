@@ -671,6 +671,35 @@ class PolicyEngine:
         """Get all pending approvals"""
         return [asdict(d) for d in self.pending_approvals.values()]
     
+    def evaluate_with_supply_chain_posture(
+        self,
+        *,
+        base_risk_score: float,
+        host_posture: Any,
+    ) -> Dict[str, Any]:
+        """
+        Phase 3 (GUAC -> PolicyEngine): Incorporate live host supply-chain exposure
+        into risk thresholds. VEX not_affected/fixed CVEs do not inflate risk.
+        """
+        posture_dict = host_posture.model_dump() if hasattr(host_posture, "model_dump") else dict(host_posture)
+        delta = float(posture_dict.get("supply_chain_risk_delta") or 0.0)
+        eff_crit = list(posture_dict.get("effective_critical_cves") or [])
+        vex_sup = list(posture_dict.get("vex_suppressed_cves") or [])
+        adjusted = round(min(1.0, max(0.0, float(base_risk_score) + delta)), 3)
+        escalated_tier = (
+            "two_person_approval"
+            if (eff_crit or adjusted >= 0.85)
+            else ("single_approval" if adjusted >= 0.60 else "auto_with_audit")
+        )
+        return {
+            "base_risk_score": float(base_risk_score),
+            "supply_chain_risk_delta": delta,
+            "adjusted_risk_score": adjusted,
+            "recommended_tier": escalated_tier,
+            "effective_critical_cves": eff_crit,
+            "vex_suppressed_cves": vex_sup,
+        }
+
     def get_policy_status(self) -> Dict:
         """Get policy engine status"""
         return {

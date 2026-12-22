@@ -1,4 +1,7 @@
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None  # type: ignore[assignment]
 import os
 import logging
 import asyncio
@@ -70,7 +73,7 @@ class KernelSignalAdapterService:
             
             seen_pids = current_pids
 
-    async def _audit_new_process(self, proc: psutil.Process, lineage_svc: Any):
+    async def _audit_new_process(self, proc: Any, lineage_svc: Any):
         """
         Assess if a new machine-level manifestation is LAWFUL or FRACTURED.
         """
@@ -167,6 +170,27 @@ class KernelSignalAdapterService:
         logger.debug("PHASE V: Performing kernel-adjacent manifesting audit...")
         # (Mock logic - scan PIDs etc.)
         pass
+
+    def enrich_async_kernel_event(self, kernel_event: Any) -> Dict[str, Any]:
+        """
+        Phase 3 (Tetragon -> ARDA): Separate synchronous in-kernel deny verdicts
+        from asynchronous userspace telemetry enrichment.
+        """
+        data = kernel_event.model_dump() if hasattr(kernel_event, "model_dump") else dict(kernel_event)
+        denied = bool(data.get("denied_in_kernel"))
+        return {
+            "event_id": data.get("event_id"),
+            "exec_id": data.get("exec_id"),
+            "parent_exec_id": data.get("parent_exec_id"),
+            "hook": data.get("hook"),
+            "action": data.get("action"),
+            "enforcement_mode": data.get("enforcement_mode"),
+            "enforced_synchronously_in_kernel": denied,
+            "async_enrichment_lane": "post_deny_forensics" if denied else "async_telemetry_observation",
+            "risk_score": 0.95 if denied else 0.35,
+            "generation": data.get("generation", "gen16"),
+            "scope": data.get("scope", 3260),
+        }
 
 # Global singleton
 kernel_adapter = KernelSignalAdapterService()

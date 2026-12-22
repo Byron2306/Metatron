@@ -1,0 +1,85 @@
+# SERAPH Phase 3 -- Opt-In T-Pot-Style Deception Profiles
+# NEVER default-on: activate explicitly with e.g.:
+#   docker compose -f docker-compose.deception-profiles.yml --profile deception-minimal up -d
+# Strict isolation: internal: true egress-blocked bridge, read_only rootfs,
+# cap_drop: ALL, no-new-privileges, per-sensor RAM/CPU caps, no host/socket mounts.
+
+networks:
+  deception_egress_blocked:
+    driver: bridge
+    internal: true
+
+services:
+  decoy-ssh-cowrie:
+    image: cowrie/cowrie:latest
+    profiles: ["deception-minimal", "deception-full"]
+    networks: ["deception_egress_blocked"]
+    ports:
+      - "127.0.0.1:2222:2222"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    mem_limit: 256m
+    cpus: "0.50"
+    environment:
+      - SERAPH_SENSOR_ID=decoy-ssh-01
+      - SERAPH_SENSOR_CONFIG_VERSION=2026.12.22-r1
+      - SERAPH_INGEST_HMAC_KEY_FILE=/run/secrets/sensor_hmac
+
+  decoy-http-tanner:
+    image: dtagdevsec/tanner:24.04
+    profiles: ["deception-web", "deception-full"]
+    networks: ["deception_egress_blocked"]
+    ports:
+      - "127.0.0.1:8880:8080"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    mem_limit: 256m
+    cpus: "0.50"
+    environment:
+      - SERAPH_SENSOR_ID=decoy-web-01
+      - SERAPH_SENSOR_CONFIG_VERSION=2026.12.22-r1
+      - SERAPH_INGEST_HMAC_KEY_FILE=/run/secrets/sensor_hmac
+
+  decoy-smb-dionaea:
+    image: dtagdevsec/dionaea:24.04
+    profiles: ["deception-full"]
+    networks: ["deception_egress_blocked"]
+    ports:
+      - "127.0.0.1:4445:445"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    mem_limit: 384m
+    cpus: "0.50"
+    environment:
+      - SERAPH_SENSOR_ID=decoy-smb-01
+      - SERAPH_SENSOR_CONFIG_VERSION=2026.12.22-r1
+      - SERAPH_INGEST_HMAC_KEY_FILE=/run/secrets/sensor_hmac
+
+  decoy-telemetry-forwarder:
+    image: python:3.12-slim
+    profiles: ["deception-minimal", "deception-web", "deception-full"]
+    networks: ["deception_egress_blocked"]
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    cpus: "0.25"
+    environment:
+      - SERAPH_SENSOR_ID=decoy-forwarder-01
+      - SERAPH_SENSOR_CONFIG_VERSION=2026.12.22-r1
+      - SERAPH_INGEST_HMAC_KEY_FILE=/run/secrets/sensor_hmac

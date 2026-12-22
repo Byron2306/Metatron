@@ -109,6 +109,54 @@ class ProcessLineageService:
                 
         return valid_count / total_lineages if total_lineages > 0 else 1.0
 
+    # --- Phase 3 (Tetragon -> ARDA): Deterministic exec_id Lineage (fixes PID reuse) ---
+    def _ensure_exec_store(self) -> None:
+        if not hasattr(self, "_exec_lineage"):
+            self._exec_lineage: Dict[str, Dict[str, Any]] = {}
+
+    def register_exec_lineage(
+        self,
+        *,
+        exec_id: str,
+        parent_exec_id: str,
+        pid: int,
+        start_time_ns: int,
+        binary_path: str = "",
+        host_id: str = "debian",
+        boot_id: str = "boot-default",
+    ) -> Dict[str, Any]:
+        self._ensure_exec_store()
+        rec = {
+            "exec_id": exec_id,
+            "parent_exec_id": parent_exec_id,
+            "pid": int(pid),
+            "start_time_ns": int(start_time_ns),
+            "binary_path": binary_path,
+            "host_id": host_id,
+            "boot_id": boot_id,
+            "status": "active",
+        }
+        self._exec_lineage[exec_id] = rec
+        return rec
+
+    def get_lineage_by_exec_id(self, exec_id: str) -> Optional[Dict[str, Any]]:
+        self._ensure_exec_store()
+        return self._exec_lineage.get(exec_id)
+
+    def get_ancestry_chain(self, exec_id: str, max_depth: int = 16) -> List[Dict[str, Any]]:
+        self._ensure_exec_store()
+        chain: List[Dict[str, Any]] = []
+        seen = set()
+        curr = exec_id
+        while curr and curr not in seen and len(chain) < max_depth:
+            rec = self._exec_lineage.get(curr)
+            if rec is None:
+                break
+            chain.append(rec)
+            seen.add(curr)
+            curr = rec.get("parent_exec_id") or ""
+        return chain
+
 # Global singleton
 lineage_service = ProcessLineageService()
 

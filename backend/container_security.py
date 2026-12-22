@@ -1867,6 +1867,16 @@ class EnhancedContainerSecurityManager:
             "signing_cache": len(self.signing_verifier.verification_cache)
         }
 
+    def get_guac_graph(self) -> Any:
+        from backend.services.guac_supply_chain import GuacSupplyChainGraph
+
+        if not hasattr(self, "_guac_graph") or self._guac_graph is None:
+            self._guac_graph = GuacSupplyChainGraph()
+        return self._guac_graph
+
+    def query_supply_chain_blast_radius(self, cve_id: str) -> Dict[str, Any]:
+        return self.get_guac_graph().query_cve_blast_radius(cve_id).model_dump()
+
     def get_stats(self) -> Dict[str, Any]:
         stats = self.get_comprehensive_stats()
         return {

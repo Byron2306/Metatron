@@ -2733,3 +2733,30 @@ def authorize_delegated_tool_call(
         human_approved=human_approved,
         blast_radius=blast_radius,
     )
+
+
+def filter_world_entities_for_mcp(
+    entities: List[Any],
+    *,
+    destination_scope: str = "mcp_external",
+    action_class: str = "passive_read",
+) -> Dict[str, Any]:
+    """
+    Phase 3 (OpenCTI -> MCP): Fail-closed TLP/PAP filter applied before exposing
+    WorldEntity objects over MCP tools.
+    """
+    from backend.services.stix_world_graph import check_sharing_allowed
+
+    allowed: List[Any] = []
+    denied: List[Dict[str, Any]] = []
+    for ent in entities:
+        marks = getattr(ent, "marking_refs", None)
+        if marks is None and isinstance(ent, dict):
+            marks = ent.get("marking_refs") or []
+        ent_id = getattr(ent, "id", None) or (ent.get("id") if isinstance(ent, dict) else "unknown")
+        decision = check_sharing_allowed(marks or [], destination_scope=destination_scope, action_class=action_class)
+        if decision.allowed:
+            allowed.append(ent)
+        else:
+            denied.append({"id": ent_id, "reason": decision.reason})
+    return {"allowed": allowed, "denied": denied, "destination_scope": destination_scope}

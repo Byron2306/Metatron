@@ -120,5 +120,52 @@ class KernelAuditTailer:
             mock_line = f'type=SYSCALL msg=audit({datetime.now(timezone.utc).timestamp()}): arch=c000003e syscall=59 success=yes exit=0 a0=7ffec3 pid=8888 ppid=1 auid=0 uid=0 gid=0 euid=0 suid=0 fsuid=0 exe="/usr/bin/sudo"'
             await self._parse_and_dispatch(mock_line)
 
+    def parse_audit_line_with_exec_id(
+        self,
+        line: str,
+        *,
+        host_id: str = "debian",
+        boot_id: str = "boot-default",
+        start_time_ns: int = 0,
+        parent_start_time_ns: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Phase 3 (Tetragon -> ARDA): Parse an auditd SYSCALL/EXECVE line and emit
+        stable exec_id + parent_exec_id tuples for process_lineage_service.py.
+        """
+        if "type=SYSCALL" not in line and "type=EXECVE" not in line:
+            return None
+        from backend.services.arda_tracing_policy import compute_exec_id
+
+        pid_raw = self._extract_field(line, "pid=")
+        ppid_raw = self._extract_field(line, "ppid=")
+        exe = self._extract_field(line, 'exe="', '"') or ""
+        pid = int(pid_raw) if (pid_raw and pid_raw.isdigit()) else 0
+        ppid = int(ppid_raw) if (ppid_raw and ppid_raw.isdigit()) else 0
+        exec_id = compute_exec_id(
+            host_id=host_id,
+            pid=pid,
+            start_time_ns=start_time_ns,
+            binary_path=exe,
+            boot_id=boot_id,
+        )
+        parent_exec_id = compute_exec_id(
+            host_id=host_id,
+            pid=ppid,
+            start_time_ns=parent_start_time_ns,
+            binary_path="",
+            boot_id=boot_id,
+        )
+        return {
+            "event_type": "exec" if "syscall=59" in line else "syscall",
+            "host_id": host_id,
+            "boot_id": boot_id,
+            "pid": pid,
+            "ppid": ppid,
+            "exec_id": exec_id,
+            "parent_exec_id": parent_exec_id,
+            "binary_path": exe,
+        }
+
     def stop(self):
         self._stop_event.set()
