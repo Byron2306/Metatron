@@ -968,6 +968,9 @@ def _build_coverage_response(force_refresh: bool = False) -> Dict[str, Any]:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": "evidence_bundle_tvr+sigma_engine",
         "catalog_source": catalog_totals.get("catalog_path"),
+        "attack_release": catalog_totals.get("attack_release"),
+        "attack_bundle_sha256": catalog_totals.get("attack_bundle_sha256"),
+        "attack_release_pinned": catalog_totals.get("release_pinned", False),
     }
 
     _coverage_cache = result

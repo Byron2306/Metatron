@@ -3,11 +3,12 @@ Honeypots Router
 ================
 Integrated with Seraph Deception Engine for campaign tracking.
 """
-from fastapi import APIRouter, HTTPException, Depends, WebSocket
+from fastapi import APIRouter, HTTPException, Depends, WebSocket, Request
 from datetime import datetime, timezone
 from typing import List, Dict, Any
 import uuid
 
+from backend.services.sensor_auth import verify_sensor_request
 from .dependencies import (
     HoneypotCreate, HoneypotResponse, HoneypotInteraction,
     get_current_user, get_db, check_permission
@@ -86,14 +87,38 @@ async def get_honeypots(current_user: dict = Depends(get_current_user)):
     return [HoneypotResponse(**h) for h in honeypots]
 
 @router.post("/{honeypot_id}/interaction")
-async def record_honeypot_interaction(honeypot_id: str, source_ip: str, action: str, data: dict = {}):
-    """Record an interaction with a honeypot (called by honeypot sensors)"""
+async def record_honeypot_interaction(
+    honeypot_id: str,
+    source_ip: str,
+    action: str,
+    request: Request,
+    data: dict = {},
+):
+    """Record an interaction with a honeypot (called by authenticated honeypot sensors)"""
     db = get_db()
     
     # Find honeypot
     honeypot = await db.honeypots.find_one({"id": honeypot_id}, {"_id": 0})
     if not honeypot:
         raise HTTPException(status_code=404, detail="Honeypot not found")
+    sensor_meta = await verify_sensor_request(
+        request,
+        db,
+        expected_sensor_id=honeypot_id,
+        payload={
+            "honeypot_id": honeypot_id,
+            "source_ip": source_ip,
+            "action": action,
+            "data": data or {},
+        },
+    )
+    sensor_id = sensor_meta["sensor_id"]
+    sensor_config_version = (
+        (data or {}).get("sensor_config_version")
+        or (sensor_meta.get("sensor_config_version") if sensor_meta.get("sensor_config_version") != "unversioned" else None)
+        or honeypot.get("config_version")
+        or "unversioned"
+    )
     
     # Determine threat level based on action
     threat_levels = {
@@ -107,12 +132,15 @@ async def record_honeypot_interaction(honeypot_id: str, source_ip: str, action: 
     interaction_doc = {
         "id": interaction_id,
         "honeypot_id": honeypot_id,
+        "sensor_id": sensor_id,
+        "sensor_config_version": sensor_config_version,
         "source_ip": source_ip,
         "source_port": data.get("source_port", 0),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "action": action,
         "data": data,
-        "threat_level": threat_levels.get(action, "medium")
+        "threat_level": threat_levels.get(action, "medium"),
+        "deception_only": True,
     }
 
     headers = data.get("headers", {})
@@ -145,6 +173,35 @@ async def record_honeypot_interaction(honeypot_id: str, source_ip: str, action: 
         interaction_doc["deception_validation_reasons"] = list(validation.reasons)
     
     await db.honeypot_interactions.insert_one(interaction_doc)
+    # Propagate OpenCanary-attributed honeypot telemetry into canonical observation_fabric
+    try:
+        from backend.services.observation_fabric import ObservationStore, build_observation
+        obs = build_observation(
+            source="opencanary_honeypot",
+            source_id=f"honeypot:{honeypot_id}:{interaction_id}",
+            event_type=f"honeypot.{action}",
+            observed_at=interaction_doc["timestamp"],
+            subject={"sensor_id": sensor_id, "honeypot_id": honeypot_id, "source_ip": source_ip},
+            payload={
+                "interaction_id": interaction_id,
+                "honeypot_id": honeypot_id,
+                "sensor_id": sensor_id,
+                "sensor_config_version": sensor_config_version,
+                "source_ip": source_ip,
+                "action": action,
+                "threat_level": interaction_doc["threat_level"],
+                "deception_only": True,
+            },
+            provenance={
+                "sensor_id": sensor_id,
+                "sensor_config_version": sensor_config_version,
+                "authenticated_sensor": True,
+            },
+        )
+        await ObservationStore(db).claim(obs)
+        interaction_doc["observation_id"] = obs.observation_id
+    except Exception:
+        pass
     
     # Update honeypot stats
     await db.honeypots.update_one(

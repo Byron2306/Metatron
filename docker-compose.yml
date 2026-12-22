@@ -62,6 +62,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: seraph-backend:latest
     container_name: seraph-backend
     restart: unless-stopped
     working_dir: /app/backend
@@ -148,6 +149,11 @@ services:
       - ./artifacts:/var/lib/seraph-ai/artifacts
       - zeek_logs:/usr/local/zeek/logs:ro
       - suricata_logs:/var/log/suricata:ro
+      - falco_data:/var/log/falco:ro
+      - osquery_logs:/var/log/osquery:ro
+      - ./yara_rules:/app/yara_rules:ro
+      - ./artifacts/integrations/yara:/var/lib/seraph-ai/artifacts/integrations/yara:ro
+      - ./artifacts/integrations/clamav:/var/lib/seraph-ai/artifacts/integrations/clamav:ro
       - ./backend:/app/backend:ro
       - ./frontend/public/downloads:/app/frontend/public/downloads:ro
       - ./scripts:/app/scripts:ro
@@ -195,6 +201,8 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.presence
+      additional_contexts:
+        seraph_backend_base: service:backend
     container_name: seraph-presence
     restart: "no"
     ports:
@@ -207,6 +215,8 @@ services:
       - MONGO_URL=mongodb://mongodb:27017
       - DB_NAME=seraph_ai_defense
     depends_on:
+      backend:
+        condition: service_healthy
       mongodb:
         condition: service_healthy
       ollama:
@@ -303,6 +313,7 @@ services:
   # Ollama (local LLM)
   # ==========================================================================
   ollama:
+    gpus: all
     image: ollama/ollama:latest
     container_name: seraph-ollama
     restart: "no"
@@ -435,8 +446,30 @@ services:
     command:
       - |
         set -e
-        echo "Updating Suricata rules via suricata-update..."
-        suricata-update --no-reload -o /var/lib/suricata/rules 2>&1 || true
+        RULE_ROOT=/var/lib/suricata/rules
+        mkdir -p "$$RULE_ROOT/versions"
+        STAGED="$$RULE_ROOT/versions/$$(date +%s)"
+        mkdir -p "$$STAGED"
+        echo "Downloading and validating staged Suricata rules..."
+        if suricata-update --no-reload -o "$$STAGED" \
+          && test -s "$$STAGED/suricata.rules" \
+          && suricata -T -c /etc/suricata/suricata.yaml \
+            --set default-rule-path="$$STAGED" \
+            --set rule-files[0]=suricata.rules; then
+          rm -f "$$RULE_ROOT/current.new"
+          ln -s "$$STAGED" "$$RULE_ROOT/current.new"
+          mv -Tf "$$RULE_ROOT/current.new" "$$RULE_ROOT/current"
+          # Prune older staged ruleset directories, keeping the last 5
+          ls -1dt "$$RULE_ROOT/versions"/* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+          echo "Validated staged rules promoted atomically."
+        else
+          rm -rf "$$STAGED"
+          if [ ! -L "$$RULE_ROOT/current" ]; then
+            echo "No valid previous Suricata ruleset available; refusing startup."
+            exit 1
+          fi
+          echo "Staged rules invalid/unavailable; retaining last-known-good ruleset."
+        fi
         CAPTURE_IFACE="${SURICATA_INTERFACE:-seraph-br0}"
         if ! ip link show "$$CAPTURE_IFACE" >/dev/null 2>&1; then
           if ip link show seraph-br0 >/dev/null 2>&1; then
@@ -450,11 +483,12 @@ services:
         fi
         echo "Starting Suricata on interface $${CAPTURE_IFACE}..."
         exec suricata -i "$$CAPTURE_IFACE" \
-          --set default-rule-path=/var/lib/suricata/rules \
+          --set default-rule-path=/var/lib/suricata/rules/current \
           --set rule-files[0]=suricata.rules \
           -l /var/log/suricata
     volumes:
       - suricata_logs:/var/log/suricata
+      - suricata_rules:/var/lib/suricata/rules
       - ./backend:/app/backend:ro
     profiles:
       - security
@@ -1074,10 +1108,11 @@ services:
     network_mode: host
     privileged: true
     environment:
-      - BACKEND_URL=http://127.0.0.1:8001
-      - REMOTE_SERVER_URL=http://127.0.0.1:8001
-      - METATRON_BACKEND_URL=http://127.0.0.1:8001
-      - METATRON_SERVER_URL=http://127.0.0.1:8001
+      - SERAPH_BACKEND_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
+      - BACKEND_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
+      - REMOTE_SERVER_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
+      - METATRON_BACKEND_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
+      - METATRON_SERVER_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
       - SERAPH_LOCAL_ENROLL_ENABLED=${SERAPH_LOCAL_ENROLL_ENABLED:-true}
       - SERAPH_PUBLIC_URL=${SERAPH_PUBLIC_URL:-https://devious-viability-linked.ngrok-free.dev}
       - INTEGRATION_API_KEY=${INTEGRATION_API_KEY:-dev-integration-key-change-me}
@@ -1089,7 +1124,7 @@ services:
       - SERAPH_WIREGUARD_DIR=/var/lib/seraph-agent/wireguard-configs
       - SERAPH_AGENT_UPDATE_INTERVAL=${SERAPH_AGENT_UPDATE_INTERVAL:-300}
       - SERAPH_AGENT_HEARTBEAT_INTERVAL=${SERAPH_AGENT_HEARTBEAT_INTERVAL:-300}
-      - SERAPH_AGENT_MONOLITHIC_LOOP=${SERAPH_AGENT_MONOLITHIC_LOOP:-false}
+      - SERAPH_AGENT_MONOLITHIC_LOOP=${SERAPH_AGENT_MONOLITHIC_LOOP:-true}
       - SERAPH_AGENT_STARTUP_DISCOVERY=${SERAPH_AGENT_STARTUP_DISCOVERY:-true}
       - SERAPH_AGENT_INITIAL_LAN_DISCOVERY=${SERAPH_AGENT_INITIAL_LAN_DISCOVERY:-true}
       - SERAPH_AGENT_NETWORK_SCANNING=${SERAPH_AGENT_NETWORK_SCANNING:-true}
@@ -1100,7 +1135,7 @@ services:
       - SERAPH_AGENT_VNS_SYNC=${SERAPH_AGENT_VNS_SYNC:-false}
       - SERAPH_AGENT_THREAT_HUNTING=${SERAPH_AGENT_THREAT_HUNTING:-false}
       - SERAPH_AGENT_AUTO_REMEDIATE=${SERAPH_AGENT_AUTO_REMEDIATE:-false}
-      - SERAPH_AGENT_VPN_AUTO_CONFIGURE=${SERAPH_AGENT_VPN_AUTO_CONFIGURE:-true}
+      - SERAPH_AGENT_VPN_AUTO_CONFIGURE=${SERAPH_AGENT_VPN_AUTO_CONFIGURE:-false}
     depends_on:
       backend:
         condition: service_healthy
@@ -1204,6 +1239,8 @@ volumes:
   falco_data:
     driver: local
   suricata_logs:
+    driver: local
+  suricata_rules:
     driver: local
   arkime_raw:
     driver: local

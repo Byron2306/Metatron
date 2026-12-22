@@ -9,7 +9,7 @@ Event Types:
 - cli.session_summary: Computed cognition summary over time window
 - deception.hit: Honey token / decoy interaction
 """
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, Request
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ import logging
 import uuid
 
 from routers.dependencies import get_current_user, get_db
+from backend.services.sensor_auth import verify_sensor_request
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/cli", tags=["CLI Events"])
@@ -119,6 +120,8 @@ class DeceptionHitEvent(BaseModel):
     host_id: str
     token_id: str
     severity: DeceptionSeverity
+    sensor_id: Optional[str] = Field(None, description="Originating deception sensor identifier")
+    sensor_config_version: Optional[str] = Field(None, description="Sensor configuration version")
     suspect_pid: Optional[int] = Field(None, description="Suspected process ID that touched decoy")
     context: Optional[Dict[str, Any]] = Field(None, description="Additional context (path, env var, etc)")
     timestamp: Optional[str] = None
@@ -146,13 +149,15 @@ class DeceptionHitEvent(BaseModel):
 async def ingest_cli_command(
     event: CLICommandEvent,
     background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user)
+    request: Request,
 ):
     """
-    Ingest a raw CLI command event from an agent.
+    Ingest a raw CLI command event from an authenticated sensor/agent.
     Stores in MongoDB and triggers background cognition processing.
     """
     db = get_db()
+    payload = event.model_dump() if hasattr(event, "model_dump") else event.dict()
+    await verify_sensor_request(request, db, expected_sensor_id=event.host_id, payload=payload)
     
     event_doc = {
         "event_id": str(uuid.uuid4()),
@@ -168,7 +173,7 @@ async def ingest_cli_command(
         "exit_code": event.exit_code,
         "duration_ms": event.duration_ms,
         "ingested_at": datetime.now(timezone.utc).isoformat(),
-        "ingested_by": current_user.get("email", "system")
+        "ingested_by": f"sensor:{event.host_id}"
     }
     
     await db.cli_commands.insert_one(event_doc)
@@ -301,45 +306,100 @@ async def get_session_summaries(
 async def ingest_deception_hit(
     event: DeceptionHitEvent,
     background_tasks: BackgroundTasks,
-    current_user: dict = Depends(get_current_user)
+    request: Request,
 ):
     """
-    Ingest a deception/honey token hit event.
-    Immediately triggers SOAR containment playbooks.
+    Ingest an authenticated deception/honey token hit event.
+    Stamps OpenCanary sensor attribution, writes into canonical observation_fabric,
+    and routes destructive containment through policy gating (never direct destructive trigger).
     """
     db = get_db()
-    
+    payload = event.model_dump() if hasattr(event, "model_dump") else event.dict()
+    expected_sensor = event.sensor_id or event.host_id
+    sensor_meta = await verify_sensor_request(
+        request,
+        db,
+        expected_sensor_id=expected_sensor,
+        payload=payload,
+    )
+    sensor_id = sensor_meta["sensor_id"]
+    sensor_config_version = (
+        event.sensor_config_version
+        or (sensor_meta.get("sensor_config_version") if sensor_meta.get("sensor_config_version") != "unversioned" else None)
+        or "unversioned"
+    )
+    event_id = str(uuid.uuid4())
+    now_iso = event.timestamp or datetime.now(timezone.utc).isoformat()
     event_doc = {
-        "event_id": str(uuid.uuid4()),
+        "event_id": event_id,
         "event_type": "deception.hit",
-        "timestamp": event.timestamp or datetime.now(timezone.utc).isoformat(),
+        "timestamp": now_iso,
         "host_id": event.host_id,
         "token_id": event.token_id,
+        "sensor_id": sensor_id,
+        "sensor_config_version": sensor_config_version,
         "severity": event.severity.value,
         "suspect_pid": event.suspect_pid,
         "context": event.context or {},
+        "deception_only": True,
+        "destructive_response_authorized": False,
         "ingested_at": datetime.now(timezone.utc).isoformat(),
-        "ingested_by": current_user.get("email", "system")
+        "ingested_by": f"sensor:{sensor_id}",
     }
-    
+
+    # Propagate into canonical observation_fabric
+    try:
+        from backend.services.observation_fabric import ObservationStore, build_observation
+        obs = build_observation(
+            source="opencanary_deception",
+            source_id=f"deception_hit:{sensor_id}:{event_id}",
+            event_type="deception.hit",
+            observed_at=now_iso,
+            subject={"host_id": event.host_id, "sensor_id": sensor_id, "token_id": event.token_id},
+            payload={
+                "event_id": event_id,
+                "host_id": event.host_id,
+                "token_id": event.token_id,
+                "sensor_id": sensor_id,
+                "sensor_config_version": sensor_config_version,
+                "severity": event.severity.value,
+                "suspect_pid": event.suspect_pid,
+                "deception_only": True,
+            },
+            provenance={
+                "sensor_id": sensor_id,
+                "sensor_config_version": sensor_config_version,
+                "authenticated_sensor": True,
+            },
+        )
+        await ObservationStore(db).claim(obs)
+        event_doc["observation_id"] = obs.observation_id
+    except Exception:
+        pass
+
     await db.deception_hits.insert_one(event_doc)
     await db.events_raw.insert_one({**event_doc})
-    
-    # Immediately trigger SOAR for deception hits
+
+    # Deception hits alone cannot directly authorize destructive response;
+    # evaluate advisory / approval-gated playbooks only.
     background_tasks.add_task(
         evaluate_playbooks_for_event,
         db,
         event_doc
     )
-    
-    logger.warning(f"DECEPTION HIT: {event.host_id} touched token {event.token_id} (severity: {event.severity})")
-    
+
+    logger.warning(f"DECEPTION HIT: {event.host_id} touched token {event.token_id} (sensor={sensor_id}, severity={event.severity})")
+
     return {
         "status": "accepted",
         "event_id": event_doc["event_id"],
+        "sensor_id": sensor_id,
+        "sensor_config_version": sensor_config_version,
+        "observation_id": event_doc.get("observation_id"),
         "severity": event.severity.value,
-        "playbook_evaluation": "triggered_immediate",
-        "message": "Deception hit event ingested - containment playbooks triggered"
+        "destructive_response_authorized": False,
+        "playbook_evaluation": "advisory_or_approval_gated",
+        "message": "Deception hit ingested with sensor attribution; destructive response requires corroboration or human approval",
     }
 
 

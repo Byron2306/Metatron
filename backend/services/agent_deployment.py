@@ -80,18 +80,8 @@ class AgentDeploymentService:
         # Agent script path
         self.agent_script_path = Path("/app/scripts/seraph_defender.py")
         
-        # Default credentials (should be configured via settings)
-        self.default_credentials = {
-            "ssh": {
-                "username": "root",
-                "key_path": os.path.expanduser("~/.ssh/id_rsa"),
-                "password": None
-            },
-            "winrm": {
-                "username": "Administrator",
-                "password": None
-            }
-        }
+        # Never guess privileged credentials or silently use a developer SSH key.
+        self.default_credentials: Dict[str, Dict] = {}
         
         logger.info("Agent Deployment Service initialized")
 

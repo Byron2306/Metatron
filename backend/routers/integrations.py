@@ -44,6 +44,107 @@ _COMPOSE_FILE = Path(
 _IDLE_TIMEOUT_SECONDS = max(60, int(os.getenv("INTEGRATIONS_WARM_IDLE_SECONDS", "1800") or "1800"))
 _IDLE_REAPER_POLL_SECONDS = max(15, int(os.getenv("INTEGRATIONS_WARM_REAPER_POLL_SECONDS", "60") or "60"))
 
+# Canonical Seraph integration fabric.
+#
+# lifecycle:
+#   continuous          baseline sensor / evidence source
+#   scheduled           normally present, work occurs periodically/on demand
+#   on_demand           specialist warmed for a bounded investigation
+#   governed_on_demand  active validation requiring governed authorization
+#   disabled_by_policy  intentionally unavailable until policy/hardware permits
+_INTEGRATION_FABRIC: Dict[str, Dict[str, Any]] = {
+    "zeek": {
+        "role": "network_truth",
+        "family": "network",
+        "lifecycle": "continuous",
+    },
+    "suricata": {
+        "role": "network_ids",
+        "family": "network",
+        "lifecycle": "continuous",
+    },
+    "arkime": {
+        "role": "packet_session_provenance",
+        "family": "network",
+        "lifecycle": "continuous",
+    },
+    "yara": {
+        "role": "artifact_pattern_detection",
+        "family": "endpoint_detection",
+        "lifecycle": "continuous",
+    },
+    "trivy": {
+        "role": "vulnerability_posture",
+        "family": "posture",
+        "lifecycle": "scheduled",
+    },
+    "osquery": {
+        "role": "endpoint_query",
+        "family": "endpoint",
+        "lifecycle": "continuous",
+    },
+    "velociraptor": {
+        "role": "endpoint_hunting_forensics",
+        "family": "forensics",
+        "lifecycle": "on_demand",
+    },
+    "volatility": {
+        "role": "memory_forensics",
+        "family": "forensics",
+        "lifecycle": "on_demand",
+    },
+    "bloodhound": {
+        "role": "identity_attack_graph",
+        "family": "identity",
+        "lifecycle": "on_demand",
+    },
+    "amass": {
+        "role": "external_asset_discovery",
+        "family": "recon",
+        "lifecycle": "on_demand",
+    },
+    "spiderfoot": {
+        "role": "osint_enrichment",
+        "family": "recon",
+        "lifecycle": "on_demand",
+    },
+    "clamav": {
+        "role": "malware_scanning",
+        "family": "endpoint_detection",
+        "lifecycle": "on_demand",
+    },
+    "cuckoo": {
+        "role": "sandbox_detonation",
+        "family": "forensics",
+        "lifecycle": "on_demand",
+    },
+    "sigma": {
+        "role": "detection_semantics",
+        "family": "analytics",
+        "lifecycle": "continuous",
+    },
+    "atomic": {
+        "role": "controlled_attack_stimulus",
+        "family": "validation",
+        "lifecycle": "governed_on_demand",
+    },
+    "purplesharp": {
+        "role": "adversary_validation",
+        "family": "validation",
+        "lifecycle": "governed_on_demand",
+    },
+    "falco": {
+        "role": "kernel_runtime_detection",
+        "family": "runtime_security",
+        "lifecycle": "disabled_by_policy",
+    },
+    "docker-posture": {
+        "role": "container_runtime_posture",
+        "family": "runtime_security",
+        "lifecycle": "continuous",
+    },
+}
+
 # Tool name -> compose profile/services to start/stop on demand.
 _INTEGRATION_WARM_TARGETS: Dict[str, Dict[str, Any]] = {
     "amass": {"profile": "amass", "services": ["amass"]},
@@ -202,7 +303,7 @@ async def _stop_idle_reaper() -> None:
 
 
 def _allow_any_authenticated_user_for_runtime() -> bool:
-    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_ANY_AUTH_USER", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -220,7 +321,7 @@ def _runtime_user_authorized(user: Optional[dict], permission: str) -> bool:
 
 def _allow_public_runtime_reads() -> bool:
     """Permit unauthenticated read-only runtime catalog access in local/non-strict mode."""
-    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "1")).strip().lower() in {
+    return str(os.getenv("INTEGRATIONS_ALLOW_PUBLIC_READ", "0")).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -288,11 +389,7 @@ async def _start_tool_runtime(
         runtime_target=runtime_target or "server",
         agent_id=agent_id,
         actor=user.get("email", user.get("id", "unknown")),
-        governance_context={
-            "approved": True,
-            "decision_id": f"integration-{tool}-direct",
-            "queue_id": f"integration-{tool}-direct",
-        },
+        governance_context=None,
     )
     await emit_world_event(
         get_db(),
@@ -557,6 +654,34 @@ class HostLogIngestRequest(BaseModel):
     raw: str
 
 
+@router.get("/runtime/fabric")
+async def runtime_integration_fabric(
+    machine_auth: Optional[dict] = Depends(verify_integrations_machine_token),
+    user: Optional[dict] = Depends(get_optional_current_user),
+):
+    if machine_auth is None:
+        if user is None and not _allow_public_runtime_reads():
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if user is not None and not _runtime_user_authorized(user, "read"):
+            raise HTTPException(status_code=403, detail="Permission denied. Required: read")
+
+    fabric = {}
+    for name, meta in _INTEGRATION_FABRIC.items():
+        fabric[name] = {
+            **meta,
+            "runtime_supported": name in SUPPORTED_RUNTIME_TOOLS,
+            "warm_target": _INTEGRATION_WARM_TARGETS.get(name),
+        }
+
+    return {
+        "integrations": fabric,
+        "count": len(fabric),
+        "runtime_supported_count": sum(
+            1 for name in fabric if name in SUPPORTED_RUNTIME_TOOLS
+        ),
+    }
+
+
 @router.get("/runtime/tools")
 async def runtime_supported_tools(
     machine_auth: Optional[dict] = Depends(verify_integrations_machine_token),
@@ -616,6 +741,35 @@ async def start_runtime_launch(
         },
         trigger_triune=False,
     )
+
+    action = str((payload.params or {}).get("action") or "").strip().lower()
+    if action != "status":
+        result_payload = job.get("result") if isinstance(job.get("result"), dict) else {}
+
+        await emit_world_event(
+            get_db(),
+            event_type="integration_evidence_observed",
+            entity_refs=[
+                tool,
+                str(job.get("id") or ""),
+                str(payload.agent_id or ""),
+            ],
+            payload={
+                "schema": "seraph.integration.evidence.v1",
+                "source_kind": "integration_runtime",
+                "tool": tool,
+                "action": action or "default",
+                "job_id": job.get("id"),
+                "job_status": job.get("status"),
+                "runtime_target": payload.runtime_target or "server",
+                "agent_id": payload.agent_id,
+                "actor": actor,
+                "result": result_payload,
+            },
+            source="integration_runtime",
+            trigger_triune=False,
+        )
+
     return _runtime_job_response(job)
 
 
@@ -702,3 +856,31 @@ async def get_artifact(job_id: str, filename: str, request: Request, user: dict 
     if not os.path.exists(candidate):
         raise HTTPException(status_code=404, detail='file not found')
     return FileResponse(candidate, filename=filename)
+
+
+@router.get("/sensors/health")
+async def get_observation_sensor_health(
+    stale_after_seconds: int = 300,
+    current_user: dict = Depends(get_current_user),
+):
+    """Security Onion-style sensor health & freshness summary on canonical observation_fabric."""
+    try:
+        from services.sensor_health import get_sensor_health_summary
+    except ImportError:
+        from backend.services.sensor_health import get_sensor_health_summary
+    return await get_sensor_health_summary(get_db(), stale_after_seconds=stale_after_seconds)
+
+
+@router.get("/sensors/lineage")
+async def get_observation_alert_lineage(
+    alert_id: Optional[str] = None,
+    observation_id: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    """Event-to-alert-to-SOAR lineage on canonical observation_fabric."""
+    try:
+        from services.sensor_health import build_event_to_alert_lineage
+    except ImportError:
+        from backend.services.sensor_health import build_event_to_alert_lineage
+    obs_ids = [observation_id] if observation_id else []
+    return await build_event_to_alert_lineage(get_db(), observation_ids=obs_ids, alert_id=alert_id)

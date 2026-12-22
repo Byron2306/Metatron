@@ -154,6 +154,8 @@ class AATLAssessment:
     # Evidence
     indicators: List[str] = field(default_factory=list)
     raw_signals: List[Dict] = field(default_factory=list)
+    atlas_techniques: List[str] = field(default_factory=list)
+    atlas_release: str = ""
     
     def to_dict(self):
         return {
@@ -176,7 +178,9 @@ class AATLAssessment:
             "threat_score": self.threat_score,
             "recommended_strategy": self.recommended_strategy.value,
             "recommended_actions": self.recommended_actions,
-            "indicators": self.indicators
+            "indicators": self.indicators,
+            "atlas_techniques": self.atlas_techniques,
+            "atlas_release": self.atlas_release,
         }
 
 
@@ -301,40 +305,9 @@ class AutonomousAgentThreatLayer:
         logger.info("AATL Engine initialized")
     
     def _is_trusted_ai_source(self, event: Dict) -> Tuple[bool, str]:
-        """
-        Check if the event originates from a trusted AI/development tool.
-        
-        Returns:
-            (is_trusted: bool, reason: str)
-        """
-        source = event.get("source", "").lower()
-        process_name = event.get("data", {}).get("process_name", "").lower()
-        parent_process = event.get("data", {}).get("parent_process", "").lower()
-        user_agent = event.get("data", {}).get("user_agent", "").lower()
-        
-        # Check direct process name match
-        for trusted in self.TRUSTED_AI_TOOLS:
-            if trusted in process_name or trusted in parent_process:
-                return True, f"Trusted AI tool: {trusted}"
-        
-        # Check user agent (for API calls)
-        trusted_agents = ["vscode", "copilot", "cursor", "jetbrains", "claude", "anthropic"]
-        for agent in trusted_agents:
-            if agent in user_agent:
-                return True, f"Trusted user agent: {agent}"
-        
-        # Check source patterns
-        for pattern in self.TRUSTED_AI_PATTERNS:
-            if re.match(pattern, source, re.IGNORECASE) or \
-               re.match(pattern, process_name, re.IGNORECASE):
-                return True, f"Matches trusted pattern"
-        
-        # Check if this is our own infrastructure (MCP servers, agents)
-        if any(x in source for x in ["metatron", "seraph", "mcp-server", "unified-agent"]):
-            return True, "Metatron infrastructure"
-        
-        return False, "Unknown source"
-    
+        """Do not let client-supplied labels, process names, or user-agent strings suppress analysis."""
+        return False, "No cryptographically verified source attestation"
+
     async def process_cli_event(self, event: Dict) -> Optional[AATLAssessment]:
         """Process a CLI event and update AATL assessment"""
         host_id = event.get("host_id", "unknown")
@@ -409,6 +382,21 @@ class AutonomousAgentThreatLayer:
         
         # 7. Recommend response strategy
         self._recommend_response(assessment)
+        # 8. Tag with pinned MITRE ATLAS AI-threat techniques
+        try:
+            from backend.services.mitre_atlas import classify_ai_threat_atlas, get_atlas_pin_metadata
+            cmd_blob = " ".join(str(c.get("command") or "") for c in commands)
+            intents = [assessment.intent_accumulation.primary_intent] + list(
+                assessment.intent_accumulation.supporting_intents or []
+            )
+            assessment.atlas_techniques = classify_ai_threat_atlas(
+                cmd_blob + " " + " ".join(assessment.indicators),
+                intents=intents,
+                event_type="aatl_session",
+            )
+            assessment.atlas_release = get_atlas_pin_metadata()["atlas_release"]
+        except Exception:
+            pass
     
     def _analyze_behavior(self, assessment: AATLAssessment, commands: List[Dict]):
         """Analyze behavioral patterns"""

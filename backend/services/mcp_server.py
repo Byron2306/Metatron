@@ -164,6 +164,37 @@ class MCPToolExecution:
     token_id: Optional[str]
     audit_hash: str
 
+    # Delegated authority lineage
+    delegation_id: Optional[str] = None
+    child_token_id: Optional[str] = None
+    gateway_execution_id: Optional[str] = None
+    delegation_receipt_hash: Optional[str] = None
+    delegation_settlement_hash: Optional[str] = None
+
+    # Settlement proof
+    telemetry_event_id: Optional[str] = None
+    telemetry_event_hash: Optional[str] = None
+    audit_record_id: Optional[str] = None
+    audit_record_hash: Optional[str] = None
+    world_event_id: Optional[str] = None
+
+    # Semantic recollection. Informational only, never authority.
+    vector_memory_entry_id: Optional[str] = None
+
+    # Polyphonic settlement
+    chorus_event_id: Optional[str] = None
+    chorus_resolution_class: Optional[str] = None
+    chorus_state: Optional[Dict[str, Any]] = None
+    edge_observation: Optional[Dict[str, Any]] = None
+
+    # Harmonic feedback derived from observed execution cadence/coherence.
+    harmonic_state: Optional[Dict[str, Any]] = None
+    harmonic_guidance: Optional[Dict[str, Any]] = None
+    harmonic_enforcement: Optional[Dict[str, Any]] = None
+
+    # Semantic recollection. Informational only, never authority.
+    vector_memory_entry_id: Optional[str] = None
+
 
 class MCPServer:
     """
@@ -975,9 +1006,19 @@ class MCPServer:
             **event_params,
         }
 
+        try:
+            from routers.dependencies import get_db
+        except Exception:
+            try:
+                from backend.routers.dependencies import get_db
+            except Exception:
+                get_db = None
+
+        db = get_db() if get_db is not None else None
+
         from soar_engine import soar_engine
 
-        execution = await soar_engine.execute_playbook(playbook_id, event)
+        execution = await soar_engine.execute_playbook(playbook_id, event, db=db)
         step_results = execution.step_results or []
         completed_steps = len([s for s in step_results if s.get("status") == "completed"])
 
@@ -1002,27 +1043,79 @@ class MCPServer:
                 "message": "Set execute=true to run memory dump collection.",
             }
 
-        from runtime_paths import ensure_data_dir
+        from backend.runtime_paths import ensure_data_dir
         from backend.services.tool_gateway import tool_gateway
+        from backend.services.token_broker import token_broker
 
-        output_dir = str(params.get("output_path") or ensure_data_dir("forensics", "memory_dumps"))
-        token_id = f"mcp-{uuid.uuid4().hex[:10]}"
+        output_dir = str(
+            params.get("output_path")
+            or ensure_data_dir("forensics", "memory_dumps")
+        )
+
+        parent_token_id = str(params.get("_token_id") or "")
+        principal = str(params.get("_principal") or "")
+        principal_identity = str(params.get("_principal_identity") or "")
+        action = str(params.get("_action") or "execute")
+        target = str(params.get("_target") or "memory_dump")
+        parent_tool_id = str(
+            params.get("_mcp_tool_id")
+            or "mcp.forensics.memory_dump"
+        )
+
+        if not parent_token_id:
+            raise PermissionError(
+                "Memory dump execution requires delegated MCP capability"
+            )
+
+        child = token_broker.delegate_token(
+            parent_token_id=parent_token_id,
+            principal=principal,
+            principal_identity=principal_identity,
+            action=action,
+            target=target,
+            parent_audience="mcp_server",
+            parent_tool_id=parent_tool_id,
+            child_audience="tool_gateway",
+            child_tool_id="memory_dump",
+            ttl_seconds=60,
+        )
+
         execution = tool_gateway.execute(
             tool_id="memory_dump",
-            parameters={"pid": pid, "output_dir": output_dir},
-            principal="mcp_server",
-            token_id=token_id,
+            parameters={
+                "pid": pid,
+                "output_dir": output_dir,
+            },
+            principal=principal,
+            token_id=child.token_id,
             trust_state="trusted",
+            principal_identity=principal_identity,
+            action=action,
+            target=target,
+        )
+
+        delegation_receipt = token_broker.settle_delegation_receipt(
+            child_token_id=child.token_id,
+            gateway_execution_id=execution.execution_id,
+            outcome=execution.status,
         )
 
         if execution.status != "success":
-            raise RuntimeError(execution.stderr or f"Memory dump failed with status={execution.status}")
+            raise RuntimeError(
+                execution.stderr
+                or f"Memory dump failed with status={execution.status}"
+            )
 
         return {
             "dump_path": output_dir,
             "size_bytes": None,
             "hash": None,
             "execution_id": execution.execution_id,
+            "gateway_execution_id": execution.execution_id,
+            "child_token_id": child.token_id,
+            "delegation_id": delegation_receipt.delegation_id,
+            "delegation_receipt_hash": delegation_receipt.receipt_hash,
+            "delegation_settlement_hash": delegation_receipt.settlement_hash,
             "stdout": execution.stdout,
         }
 
@@ -1622,15 +1715,95 @@ class MCPServer:
             return self._error_response(message, f"Unknown message type: {message.message_type}")
     
     async def _handle_tool_request(self, message: MCPMessage) -> MCPMessage:
-        """Handle a tool execution request"""
+        """Handle a tool execution request through the capability membrane."""
         tool_id = message.destination
-        
+
         # Check if tool exists
         if tool_id not in self.tools:
             return self._error_response(message, f"Unknown tool: {tool_id}")
-        
+
         tool = self.tools[tool_id]
-        payload = message.payload
+        payload = message.payload or {}
+
+        # ------------------------------------------------------------------
+        # CAPABILITY MEMBRANE
+        #
+        # A signed MCP message proves message integrity. It does NOT prove
+        # authority to execute a tool. Tool execution requires a live,
+        # identity-bound, audience-bound, tool-bound capability token.
+        # ------------------------------------------------------------------
+        token_id = payload.get("token_id")
+        principal_identity = payload.get("principal_identity")
+        action = str(payload.get("action") or "execute")
+        target = str(payload.get("target") or tool_id)
+
+        if not token_id:
+            return self._error_response(
+                message,
+                "Capability denied: missing token_id",
+            )
+
+        if not principal_identity:
+            return self._error_response(
+                message,
+                "Capability denied: missing principal_identity",
+            )
+
+        try:
+            from backend.services.token_broker import token_broker
+
+            # Preserve signed authority provenance before validation may
+            # consume and remove the capability from the active set.
+            capability_token = token_broker.active_tokens.get(
+                str(token_id)
+            )
+
+            # MCP-native handlers consume authority here.
+            # Gateway-backed handlers only inspect here; delegation will
+            # atomically consume the parent and mint the narrower child.
+            gateway_delegation_map = {
+                "mcp.forensics.memory_dump": "memory_dump",
+            }
+            delegates_to_gateway = tool_id in gateway_delegation_map
+
+            valid_token, token_message = token_broker.validate_token(
+                token_id=str(token_id),
+                principal=str(message.source),
+                principal_identity=str(principal_identity),
+                action=action,
+                target=target,
+                audience="mcp_server",
+                tool_id=tool_id,
+                consume=not delegates_to_gateway,
+            )
+        except Exception as exc:
+            logger.exception(
+                "MCP capability validation failed for %s",
+                tool_id,
+            )
+            return self._error_response(
+                message,
+                f"Capability validation error: {exc}",
+            )
+
+        if not valid_token:
+            logger.warning(
+                "MCP: capability denied | principal=%s tool=%s reason=%s",
+                message.source,
+                tool_id,
+                token_message,
+            )
+            return self._error_response(
+                message,
+                f"Capability denied: {token_message}",
+            )
+
+        logger.info(
+            "MCP: capability accepted | principal=%s tool=%s token=%s",
+            message.source,
+            tool_id,
+            token_id,
+        )
         
         # Create execution record
         execution = MCPToolExecution(
@@ -1655,16 +1828,38 @@ class MCPServer:
         if tool_id in self.tool_handlers:
             try:
                 handler = self.tool_handlers[tool_id]
+
+                execution_params = dict(payload.get("params", {}))
+                execution_params["_token_id"] = token_id
+                execution_params["_principal"] = message.source
+                execution_params["_principal_identity"] = principal_identity
+                execution_params["_action"] = action
+                execution_params["_target"] = target
+                execution_params["_mcp_tool_id"] = tool_id
+
                 if asyncio.iscoroutinefunction(handler):
                     result = await asyncio.wait_for(
-                        handler(payload.get("params", {})),
+                        handler(execution_params),
                         timeout=tool.timeout_seconds
                     )
                 else:
-                    result = handler(payload.get("params", {}))
+                    result = handler(execution_params)
                 
                 execution.status = "success"
                 execution.output = result
+
+                if isinstance(result, dict):
+                    execution.delegation_id = result.get("delegation_id")
+                    execution.child_token_id = result.get("child_token_id")
+                    execution.gateway_execution_id = result.get(
+                        "gateway_execution_id"
+                    )
+                    execution.delegation_receipt_hash = result.get(
+                        "delegation_receipt_hash"
+                    )
+                    execution.delegation_settlement_hash = result.get(
+                        "delegation_settlement_hash"
+                    )
                 
             except asyncio.TimeoutError:
                 execution.status = "timeout"
@@ -1694,11 +1889,671 @@ class MCPServer:
         
         execution.completed_at = datetime.now(timezone.utc).isoformat()
         
-        # Compute audit hash
+        # Compute MCP-local execution hash.
         execution.audit_hash = hashlib.sha256(
-            json.dumps(asdict(execution), sort_keys=True).encode()
+            json.dumps(
+                asdict(execution),
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode()
         ).hexdigest()[:32]
-        
+
+        # --------------------------------------------------------------
+        # PROOF + SETTLEMENT
+        #
+        # The execution result becomes:
+        #   1. a hash-chained telemetry event,
+        #   2. a structured audit-chain record,
+        #   3. a canonical world-state settlement event.
+        #
+        # Vector memory is deliberately NOT authoritative here.
+        # --------------------------------------------------------------
+        try:
+            from backend.services.telemetry_chain import (
+                tamper_evident_telemetry,
+            )
+            from backend.services.world_events import emit_world_event
+            from backend.services.token_broker import token_broker
+
+            delegation_receipt = None
+            if execution.child_token_id:
+                delegation_receipt = (
+                    token_broker.get_delegation_receipt(
+                        child_token_id=execution.child_token_id,
+                    )
+                )
+
+            governance_decision_id = (
+                delegation_receipt.governance_decision_id
+                if delegation_receipt is not None
+                else getattr(
+                    capability_token,
+                    "governance_decision_id",
+                    None,
+                )
+            )
+
+            governance_queue_id = (
+                delegation_receipt.governance_queue_id
+                if delegation_receipt is not None
+                else getattr(
+                    capability_token,
+                    "governance_queue_id",
+                    None,
+                )
+            )
+
+            governance_action_type = (
+                delegation_receipt.governance_action_type
+                if delegation_receipt is not None
+                else getattr(
+                    capability_token,
+                    "governance_action_type",
+                    None,
+                )
+            )
+
+            lineage = {
+                "mcp_execution_id": execution.execution_id,
+                "mcp_execution_hash": execution.audit_hash,
+                "parent_token_id": execution.token_id,
+                "child_token_id": execution.child_token_id,
+                "delegation_id": execution.delegation_id,
+                "delegation_receipt_hash":
+                    execution.delegation_receipt_hash,
+                "delegation_settlement_hash":
+                    execution.delegation_settlement_hash,
+                "gateway_execution_id":
+                    execution.gateway_execution_id,
+                "governance_decision_id":
+                    governance_decision_id,
+                "governance_queue_id":
+                    governance_queue_id,
+                "governance_action_type":
+                    governance_action_type,
+            }
+
+            severity = (
+                "info"
+                if execution.status == "success"
+                else "warning"
+            )
+
+            telemetry_event = (
+                tamper_evident_telemetry.ingest_event(
+                    event_type="mcp.tool_execution.settled",
+                    severity=severity,
+                    data={
+                        "tool_id": tool_id,
+                        "principal": message.source,
+                        "principal_identity":
+                            principal_identity,
+                        "action": action,
+                        "target": target,
+                        "status": execution.status,
+                        "lineage": lineage,
+                    },
+                    trace_id=message.trace_id,
+                )
+            )
+
+            execution.telemetry_event_id = (
+                telemetry_event.event_id
+            )
+            execution.telemetry_event_hash = (
+                telemetry_event.event_hash
+            )
+
+            audit_record = (
+                tamper_evident_telemetry.record_action(
+                    principal=str(message.source),
+                    principal_trust_state="trusted",
+                    action=action,
+                    targets=[target],
+                    policy_decision_id=(
+                        execution.policy_decision_id
+                        or governance_decision_id
+                        or ""
+                    ),
+                    token_id=str(
+                        execution.token_id or ""
+                    ),
+                    constraints={
+                        "authority_lineage": lineage,
+                        "telemetry_event_id":
+                            telemetry_event.event_id,
+                        "telemetry_event_hash":
+                            telemetry_event.event_hash,
+                    },
+                    tool_id=tool_id,
+                    result=execution.status,
+                    result_details=execution.error,
+                    governance_decision_id=(
+                        governance_decision_id
+                    ),
+                    governance_queue_id=(
+                        governance_queue_id
+                    ),
+                    execution_id=execution.execution_id,
+                    trace_id=message.trace_id,
+                )
+            )
+
+            execution.audit_record_id = (
+                audit_record.record_id
+            )
+            execution.audit_record_hash = (
+                audit_record.record_hash
+            )
+
+            settlement_type = (
+                "executor_completed"
+                if execution.status == "success"
+                else "executor_failed"
+            )
+
+            world_result = await emit_world_event(
+                db=getattr(self, "db", None),
+                event_type=settlement_type,
+                entity_refs=[
+                    f"mcp_execution:{execution.execution_id}",
+                    f"tool:{tool_id}",
+                    f"target:{target}",
+                ],
+                payload={
+                    "status": execution.status,
+                    "principal": message.source,
+                    "principal_identity":
+                        principal_identity,
+                    "action": action,
+                    "target": target,
+                    "tool_id": tool_id,
+                    "mcp_execution_id":
+                        execution.execution_id,
+                    "mcp_execution_hash":
+                        execution.audit_hash,
+                    "telemetry_event_id":
+                        telemetry_event.event_id,
+                    "telemetry_event_hash":
+                        telemetry_event.event_hash,
+                    "audit_record_id":
+                        audit_record.record_id,
+                    "audit_record_hash":
+                        audit_record.record_hash,
+                    "authority_lineage": lineage,
+                },
+                # Settlement is recorded now. Chorus/Harmonic activation
+                # becomes the next bounded phase rather than recursively
+                # invoking governance from inside the execution membrane.
+                trigger_triune=False,
+                source="mcp_server",
+            )
+
+            execution.world_event_id = (
+                world_result["event"]["id"]
+            )
+
+        except Exception as proof_exc:
+            # Execution has already occurred. Proof failure must therefore
+            # never be hidden as execution success.
+            execution.status = "failed"
+            execution.error = (
+                "Execution completed but settlement proof failed: "
+                f"{proof_exc}"
+            )
+            logger.exception(
+                "MCP settlement proof failed for execution %s",
+                execution.execution_id,
+            )
+
+        # --------------------------------------------------------------
+        # CHORUS SETTLEMENT
+        #
+        # Score only participants and sequence elements that this MCP
+        # execution can actually prove occurred. Missing companions remain
+        # missing evidence rather than being inferred into existence.
+        # --------------------------------------------------------------
+        try:
+            from backend.services.chorus_engine import get_chorus_engine
+
+            chorus = get_chorus_engine(
+                getattr(self, "db", None)
+            )
+
+            def _iso_ms(value):
+                if not value:
+                    return None
+                try:
+                    return (
+                        datetime.fromisoformat(
+                            str(value).replace("Z", "+00:00")
+                        ).timestamp()
+                        * 1000.0
+                    )
+                except Exception:
+                    return None
+
+            started_ms = _iso_ms(execution.started_at)
+            completed_ms = _iso_ms(execution.completed_at)
+            closure_ms = (
+                datetime.now(timezone.utc).timestamp()
+                * 1000.0
+            )
+
+            observed_participants = ["dispatch"]
+
+            if execution.gateway_execution_id:
+                observed_participants.append("executor")
+
+            if execution.audit_record_id:
+                observed_participants.append(
+                    "audit_closure"
+                )
+
+            observed_sequence = ["dispatch"]
+
+            if execution.gateway_execution_id:
+                observed_sequence.extend([
+                    "executor_started",
+                    "executor_completed",
+                ])
+
+            if execution.audit_record_id:
+                observed_sequence.append(
+                    "audit_closure"
+                )
+
+            if execution.world_event_id:
+                observed_sequence.append(
+                    "edge_settled"
+                )
+
+            timestamps_ms = {}
+
+            if started_ms is not None:
+                timestamps_ms["dispatch"] = started_ms
+                timestamps_ms["executor_started"] = (
+                    started_ms
+                )
+
+            if completed_ms is not None:
+                timestamps_ms["executor_completed"] = (
+                    completed_ms
+                )
+
+            if execution.audit_record_id:
+                timestamps_ms["audit_closure"] = (
+                    closure_ms
+                )
+
+            if execution.world_event_id:
+                timestamps_ms["edge_settled"] = (
+                    closure_ms
+                )
+
+            observation_model = (
+                chorus.collect_edge_participants(
+                    action_id=execution.execution_id,
+                    context={
+                        "edge_type":
+                            "mcp_tool_invocation",
+                        "observed_participants":
+                            observed_participants,
+                        "observed_sequence":
+                            observed_sequence,
+                        "timestamps_ms":
+                            timestamps_ms,
+                        "audit_events": (
+                            ["audit_closed"]
+                            if execution.audit_record_id
+                            else []
+                        ),
+                        "state_events": [
+                            event
+                            for event in (
+                                "executor_started"
+                                if execution.gateway_execution_id
+                                else None,
+                                "executor_completed"
+                                if execution.gateway_execution_id
+                                else None,
+                                "edge_settled"
+                                if execution.world_event_id
+                                else None,
+                            )
+                            if event
+                        ],
+                        "vns_events": [],
+                    },
+                )
+            )
+
+            spec_model = chorus.load_edge_chorus_spec(
+                "mcp_tool_invocation"
+            )
+
+            chorus_model = chorus.assemble_chorus_state(
+                spec=spec_model,
+                observation=observation_model,
+            )
+
+            if hasattr(observation_model, "model_dump"):
+                observation_doc = (
+                    observation_model.model_dump()
+                )
+            elif hasattr(observation_model, "dict"):
+                observation_doc = observation_model.dict()
+            else:
+                observation_doc = dict(
+                    observation_model.__dict__
+                )
+
+            if hasattr(chorus_model, "model_dump"):
+                chorus_doc = chorus_model.model_dump()
+            elif hasattr(chorus_model, "dict"):
+                chorus_doc = chorus_model.dict()
+            else:
+                chorus_doc = dict(
+                    chorus_model.__dict__
+                )
+
+            execution.edge_observation = observation_doc
+            execution.chorus_state = chorus_doc
+            execution.chorus_resolution_class = str(
+                chorus_doc.get("resolution_class")
+                or "unknown"
+            )
+
+            from backend.services.world_events import (
+                emit_world_event,
+            )
+
+            chorus_event_type = (
+                "edge_chorus_fractured"
+                if execution.chorus_resolution_class
+                in {"dissonant", "fractured"}
+                else "edge_settled"
+            )
+
+            chorus_world = await emit_world_event(
+                db=getattr(self, "db", None),
+                event_type=chorus_event_type,
+                entity_refs=[
+                    f"mcp_execution:{execution.execution_id}",
+                    f"tool:{tool_id}",
+                    f"target:{target}",
+                ],
+                payload={
+                    "action_id":
+                        execution.execution_id,
+                    "edge_type":
+                        "mcp_tool_invocation",
+                    "outcome":
+                        execution.status,
+                    "chorus_state":
+                        chorus_doc,
+                    "edge_observation":
+                        observation_doc,
+                    "audit_record_id":
+                        execution.audit_record_id,
+                    "telemetry_event_id":
+                        execution.telemetry_event_id,
+                    "world_event_id":
+                        execution.world_event_id,
+                    "delegation_id":
+                        execution.delegation_id,
+                },
+                trigger_triune=(
+                    execution.chorus_resolution_class
+                    in {"dissonant", "fractured"}
+                ),
+                source="mcp_server:chorus",
+            )
+
+            execution.chorus_event_id = (
+                chorus_world["event"]["id"]
+            )
+
+        except Exception as chorus_exc:
+            logger.warning(
+                "MCP chorus settlement failed for %s: %s",
+                execution.execution_id,
+                chorus_exc,
+            )
+
+        # --------------------------------------------------------------
+        # HARMONIC FEEDBACK
+        #
+        # Chorus tells us whether the distributed performance cohered.
+        # Harmonic feedback turns that observed performance into guidance
+        # for future governance. It does not retroactively authorize or
+        # revoke an execution that has already settled.
+        # --------------------------------------------------------------
+        try:
+            from backend.services.harmonic_engine import (
+                get_harmonic_engine,
+            )
+            from backend.services.harmonic_policy import (
+                get_harmonic_policy_service,
+            )
+
+            harmonic = get_harmonic_engine(
+                getattr(self, "db", None)
+            )
+            harmonic_policy = (
+                get_harmonic_policy_service()
+            )
+
+            harmonic_observation = (
+                harmonic.score_observation(
+                    actor_id=str(message.source),
+                    tool_name=str(tool_id),
+                    target_domain=str(target),
+                    environment=str(
+                        os.environ.get(
+                            "ENVIRONMENT",
+                            "local",
+                        )
+                    ),
+                    stage="chorus_settlement",
+                    timestamp_ms=(
+                        datetime.now(
+                            timezone.utc
+                        ).timestamp()
+                        * 1000.0
+                    ),
+                    operation=action,
+                    context={
+                        "outcome": execution.status,
+                        "mcp_execution_id":
+                            execution.execution_id,
+                        "gateway_execution_id":
+                            execution.gateway_execution_id,
+                        "delegation_id":
+                            execution.delegation_id,
+                        "audit_record_id":
+                            execution.audit_record_id,
+                        "world_event_id":
+                            execution.world_event_id,
+                        "chorus_event_id":
+                            execution.chorus_event_id,
+                        "chorus_resolution_class":
+                            execution.chorus_resolution_class,
+                        "chorus_quality": (
+                            (
+                                execution.chorus_state
+                                or {}
+                            ).get(
+                                "chorus_quality"
+                            )
+                        ),
+                        "missing_participants": (
+                            (
+                                execution.edge_observation
+                                or {}
+                            ).get(
+                                "missing_participants",
+                                [],
+                            )
+                        ),
+                    },
+                )
+            )
+
+            execution.harmonic_state = (
+                harmonic_observation.get(
+                    "harmonic_state"
+                )
+                or {}
+            )
+
+            harmonic_modulation = (
+                harmonic_policy.apply_harmonic_obligations(
+                    harmonic_state=
+                        execution.harmonic_state
+                )
+            )
+
+            execution.harmonic_guidance = (
+                harmonic_modulation.get(
+                    "harmonic_guidance"
+                )
+                or {}
+            )
+
+            execution.harmonic_enforcement = (
+                harmonic_modulation.get(
+                    "harmonic_enforcement"
+                )
+                or {}
+            )
+
+        except Exception as harmonic_exc:
+            logger.warning(
+                "MCP harmonic feedback failed for %s: %s",
+                execution.execution_id,
+                harmonic_exc,
+            )
+
+        # Recompute after settlement references are attached so the final
+        # MCP execution hash covers the completed proof envelope.
+        execution.audit_hash = hashlib.sha256(
+            json.dumps(
+                asdict(execution),
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode()
+        ).hexdigest()[:32]
+
+        # --------------------------------------------------------------
+        # SEMANTIC MEMORY
+        #
+        # Memory is downstream of proof + state. It may inform future
+        # reasoning, but it cannot grant authority. Failure here must not
+        # invalidate an already-settled execution.
+        # --------------------------------------------------------------
+        try:
+            from backend.services.vector_memory import (
+                vector_memory,
+                MemoryNamespace,
+                TrustLevel,
+            )
+
+            memory_entry = vector_memory.store(
+                content=(
+                    f"MCP tool execution {execution.status}: "
+                    f"{tool_id} performed action {action} "
+                    f"against {target}. "
+                    f"MCP execution {execution.execution_id}. "
+                    f"Gateway execution "
+                    f"{execution.gateway_execution_id or 'none'}."
+                ),
+                namespace=MemoryNamespace.OBSERVATIONS,
+                structured_data={
+                    "record_type": "mcp_execution_settlement",
+                    "status": execution.status,
+                    "tool_id": tool_id,
+                    "action": action,
+                    "target": target,
+                    "principal": message.source,
+
+                    "mcp_execution_id":
+                        execution.execution_id,
+                    "mcp_execution_hash":
+                        execution.audit_hash,
+
+                    "gateway_execution_id":
+                        execution.gateway_execution_id,
+
+                    "delegation_id":
+                        execution.delegation_id,
+                    "parent_token_id":
+                        execution.token_id,
+                    "child_token_id":
+                        execution.child_token_id,
+
+                    "delegation_receipt_hash":
+                        execution.delegation_receipt_hash,
+                    "delegation_settlement_hash":
+                        execution.delegation_settlement_hash,
+
+                    "telemetry_event_id":
+                        execution.telemetry_event_id,
+                    "telemetry_event_hash":
+                        execution.telemetry_event_hash,
+
+                    "audit_record_id":
+                        execution.audit_record_id,
+                    "audit_record_hash":
+                        execution.audit_record_hash,
+
+                    "world_event_id":
+                        execution.world_event_id,
+
+                    "chorus_event_id":
+                        execution.chorus_event_id,
+                    "chorus_resolution_class":
+                        execution.chorus_resolution_class,
+                    "chorus_state":
+                        execution.chorus_state,
+                    "edge_observation":
+                        execution.edge_observation,
+
+                    "harmonic_state":
+                        execution.harmonic_state,
+                    "harmonic_guidance":
+                        execution.harmonic_guidance,
+                    "harmonic_enforcement":
+                        execution.harmonic_enforcement,
+                },
+                source="mcp_server:settlement",
+                source_type="pipeline",
+                created_by="mcp_server",
+                trust_level=TrustLevel.HIGH,
+                confidence=0.95,
+                evidence_refs=[
+                    ref for ref in (
+                        execution.telemetry_event_id,
+                        execution.audit_record_id,
+                        execution.world_event_id,
+                    )
+                    if ref
+                ],
+            )
+
+            execution.vector_memory_entry_id = (
+                memory_entry.entry_id
+            )
+
+        except Exception as memory_exc:
+            logger.warning(
+                "MCP semantic memory indexing failed for %s: %s",
+                execution.execution_id,
+                memory_exc,
+            )
+
         # Create response
         return self.create_message(
             message_type=MCPMessageType.TOOL_RESPONSE,
@@ -1839,3 +2694,19 @@ class MCPServer:
 
 # Global singleton
 mcp_server = MCPServer()
+
+
+def tag_mcp_event_with_atlas(tool_name: str, payload_text: str = "", *, denied: bool = False) -> dict:
+    """Tag an MCP tool invocation or denial with pinned MITRE ATLAS AML.T* techniques."""
+    from backend.services.mitre_atlas import classify_ai_threat_atlas, get_atlas_pin_metadata
+    meta = get_atlas_pin_metadata()
+    techniques = classify_ai_threat_atlas(
+        payload_text,
+        tool_name=tool_name,
+        event_type="mcp_tool_denied" if denied else "mcp_tool_call",
+    )
+    return {
+        "atlas_release": meta["atlas_release"],
+        "atlas_catalog_sha256": meta["catalog_sha256"],
+        "atlas_techniques": techniques,
+    }

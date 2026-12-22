@@ -143,6 +143,7 @@ from routers.kibana import router as kibana_router
 from routers.identity import router as identity_router
 from routers.attestation import router as attestation_router
 from routers.fabric import router as fabric_router
+from routers.evidence_graph import router as evidence_graph_router
 from routers.formation import router as formation_router
 from routers.metatron import router as metatron_router
 from routers.sigma import router as sigma_router
@@ -239,6 +240,7 @@ app.include_router(browser_isolation_router, prefix="/api")
 app.include_router(kibana_router, prefix="/api")
 app.include_router(attestation_router, prefix="/api")
 app.include_router(fabric_router, prefix="/api")
+app.include_router(evidence_graph_router, prefix="/api")
 app.include_router(formation_router, prefix="/api")
 app.include_router(metatron_router, prefix="/api")
 app.include_router(sigma_router, prefix="/api")
@@ -584,6 +586,14 @@ async def startup():
     except Exception as e:
         logger.error(f"Failed to initialize OS Enforcement Service: {e}")
 
+    # Initialize VNS persistence on the canonical services.vns singleton
+    try:
+        from services.vns import vns
+        vns.set_db(db)
+        logger.info("VNS database persistence initialized successfully")
+    except Exception as e:
+        logger.error(f"Failed to initialize VNS database persistence: {e}")
+
     # Initialize AATL (Autonomous Agent Threat Layer)
     try:
         from services.aatl import init_aatl_engine
@@ -594,11 +604,18 @@ async def startup():
     
     # Initialize AATR (Autonomous AI Threat Registry)
     try:
-        from services.aatr import init_aatr
+        from services.aatr import init_aatr, require_aatr_ready
         await init_aatr(db)
-        logger.info("AATR initialized successfully")
+        readiness = await require_aatr_ready(db)
+        logger.info(f"AATR initialized successfully: {readiness}")
     except Exception as e:
+        if is_production_like():
+            raise
         logger.error(f"Failed to initialize AATR: {e}")
+
+    # Correctness-critical indexes must fail startup if uniqueness cannot be enforced.
+    from services.observation_fabric import ObservationStore
+    await ObservationStore(db).ensure_indexes()
 
     # MongoDB indexes for UI-critical endpoints (Command Center, dashboards).
     try:
@@ -609,6 +626,10 @@ async def startup():
         await db.agent_commands.create_index([("command_id", 1)])
         await db.integrations_jobs.create_index([("id", 1)])
         await db.integrations_jobs.create_index([("command_id", 1)])
+        await db.soar_executions.create_index([("id", 1)], unique=True)
+        await db.soar_executions.create_index([("playbook_id", 1), ("started_at", -1)])
+        await db.soar_executions.create_index([("semantic_response_state", 1), ("started_at", -1)])
+        await db.soar_executions.create_index([("trigger_event.trigger_type", 1), ("started_at", -1)])
         await db.alerts.create_index([("created_at", -1)])
         await db.threats.create_index([("created_at", -1)])
         await db.unified_agents.create_index([("last_heartbeat", -1)])

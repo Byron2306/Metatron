@@ -172,9 +172,11 @@ class OutboundGateService:
             "harmonic_shape_reasons": list(raw.get("harmonic_shape_reasons") or []),
             "harmonic_band": raw.get("harmonic_band") or harmonic_guidance.get("band"),
             "harmonic_confidence": raw.get("harmonic_confidence")
-            or float((harmonic_state_at_gate or {}).get("confidence") or 0.0),
+            if raw.get("harmonic_confidence") or type(raw.get("harmonic_confidence")) in (int, float)
+            else float((harmonic_state_at_gate or {}).get("confidence") or 0.0),
             "harmonic_discord": raw.get("harmonic_discord")
-            or float((harmonic_state_at_gate or {}).get("discord_score") or 0.0),
+            if raw.get("harmonic_discord") or type(raw.get("harmonic_discord")) in (int, float)
+            else float((harmonic_state_at_gate or {}).get("discord_score") or 0.0),
             "harmonic_obligations": list(
                 dict.fromkeys(list(raw.get("harmonic_obligations") or []) + list(harmonic_obligations or []))
             ),

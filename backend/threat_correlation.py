@@ -591,10 +591,8 @@ class ThreatCorrelationEngine:
             # Step 7: Calculate confidence
             result.confidence = self._calculate_confidence(result)
             
-            # Step 8: Execute auto-actions if enabled
-            if self.auto_correlate_enabled:
-                actions = await self._execute_auto_actions(threat, result)
-                result.auto_actions_taken = actions
+            # Analytics are advisory; never directly invoke enforcement auto-actions.
+            result.auto_actions_taken = []
             
             # Cache result
             self.correlation_cache[threat_id] = result
@@ -1253,7 +1251,10 @@ class ThreatCorrelationEngine:
             await self._db.auto_actions.insert_one({
                 "threat_id": threat.get("id"),
                 "correlation_id": result.correlation_id,
-                "actions": actions_taken,
+                "actions": [],
+                "proposed_actions": actions_taken,
+                "advisory_only": True,
+                "governance_authorization_required": True,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             })
         

@@ -19,6 +19,7 @@ import json
 import os
 import socket
 import ipaddress
+import re
 from pathlib import Path
 
 
@@ -225,15 +226,19 @@ async def _ensure_unified_alert_state_fields(
 # ============================================================
 
 def _get_agent_secret() -> str:
-    """Get or generate the agent enrollment secret"""
-    secret = os.environ.get('SERAPH_AGENT_SECRET')
-    if not secret:
-        # Generate a secret for development - in production, set SERAPH_AGENT_SECRET
-        secret = 'dev-agent-secret-change-in-production'
-        logger.warning("SERAPH_AGENT_SECRET not set. Using default development secret.")
+    """Load the server-side HMAC secret; never use a public development default."""
+    secret = os.environ.get("SERAPH_AGENT_SECRET", "")
+    if len(secret) >= 32:
+        return secret
+    production_like = os.environ.get("ENVIRONMENT", "").lower() in {"prod", "production", "staging"}
+    if production_like:
+        raise RuntimeError("SERAPH_AGENT_SECRET (>=32 characters) is required in production-like environments")
+    secret = secrets.token_urlsafe(48)
+    logger.warning("SERAPH_AGENT_SECRET absent/weak; using ephemeral development-only key")
     return secret
 
 AGENT_SECRET = _get_agent_secret()
+ENROLLMENT_SECRET = os.environ.get("SERAPH_ENROLLMENT_KEY") or os.environ.get("ENROLLMENT_KEY") or ""
 EDM_DATASET_COLLECTION = "edm_dataset_versions"
 EDM_HITS_COLLECTION = "agent_edm_telemetry"
 EDM_ROLLOUT_COLLECTION = "edm_rollouts"
@@ -300,15 +305,49 @@ def _is_ip_trusted(ip_address: str) -> bool:
 
 
 def _generate_agent_token(agent_id: str) -> str:
-    """Generate an HMAC-based token for agent authentication"""
-    timestamp = str(int(datetime.now(timezone.utc).timestamp()))
-    message = f"{agent_id}:{timestamp}"
-    signature = hmac.new(
-        AGENT_SECRET.encode(),
-        message.encode(),
-        hashlib.sha256
-    ).hexdigest()
-    return f"{timestamp}:{signature}"
+    """Generate a high-entropy opaque per-agent bearer credential (returned only at enrollment)."""
+    return secrets.token_urlsafe(48)
+
+
+def _agent_token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _compute_config_sha256(config: Optional[Dict[str, Any]]) -> str:
+    canonical = json.dumps(config or {}, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _evaluate_agent_config_drift(
+    *,
+    expected_version: Optional[str],
+    expected_sha256: Optional[str],
+    expected_config: Optional[Dict[str, Any]],
+    reported_version: Optional[str],
+    reported_sha256: Optional[str],
+    reported_config: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Wazuh-style agent config-drift detection comparing expected vs reported config."""
+    drift_fields: List[str] = []
+    if expected_version and reported_version and expected_version != reported_version:
+        drift_fields.append("config_version")
+    eff_expected_sha = expected_sha256 or (_compute_config_sha256(expected_config) if expected_config else None)
+    eff_reported_sha = reported_sha256 or (_compute_config_sha256(reported_config) if reported_config else None)
+    if eff_expected_sha and eff_reported_sha and eff_expected_sha != eff_reported_sha:
+        drift_fields.append("config_sha256")
+    if isinstance(expected_config, dict) and isinstance(reported_config, dict):
+        all_keys = sorted(set(expected_config.keys()) | set(reported_config.keys()))
+        for k in all_keys:
+            if expected_config.get(k) != reported_config.get(k):
+                drift_fields.append(f"config.{k}")
+    return {
+        "drift_detected": bool(drift_fields),
+        "drift_fields": drift_fields,
+        "expected_config_version": expected_version,
+        "reported_config_version": reported_version,
+        "expected_config_sha256": eff_expected_sha,
+        "reported_config_sha256": eff_reported_sha,
+    }
 
 
 def _infer_public_base_url(request: Request, server_url: Optional[str] = None) -> str:
@@ -440,74 +479,106 @@ def _sync_enrollment_to_email_and_mobile(name: str, email: str, platform: str, d
     return results
 
 
-def _verify_agent_token(agent_id: str, token: str) -> bool:
-    """Verify an agent's authentication token"""
+async def _verify_agent_token(agent_id: str, token: str) -> Optional[Dict[str, Any]]:
+    """Verify a stored, revocable per-agent SHA-256 hashed bearer credential."""
+    if not agent_id or not token or len(token) > 512:
+        return None
+    agent = await db.unified_agents.find_one({"agent_id": agent_id})
+    if not agent:
+        return None
+    if agent.get("revoked"):
+        return None
+    expected_digest = agent.get("auth_token_sha256")
+    if not expected_digest:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "legacy_agent_reenrollment_required",
+                "message": "Agent lacks hashed bearer credential; re-enroll with X-Enrollment-Key",
+            },
+        )
+    if not hmac.compare_digest(_agent_token_digest(token), str(expected_digest)):
+        return None
+    return agent
+
+
+def _sign_agent_heartbeat_payload(agent_id: str, timestamp: str, nonce: str, body: bytes, token: str) -> str:
+    msg = f"{agent_id}:{timestamp}:{nonce}:".encode("utf-8") + hashlib.sha256(body).digest()
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+async def _verify_agent_heartbeat_signature(
+    request: Request,
+    agent_id: str,
+    token: str,
+    *,
+    max_skew_seconds: int = 300,
+) -> None:
+    ts = request.headers.get("x-agent-timestamp", "")
+    nonce = request.headers.get("x-agent-nonce", "")
+    sig = request.headers.get("x-agent-signature", "")
+    if not ts or not nonce or not sig:
+        raise HTTPException(status_code=401, detail="Signed heartbeat headers required")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", nonce):
+        raise HTTPException(status_code=401, detail="Invalid heartbeat nonce")
     try:
-        parts = token.split(':')
-        if len(parts) != 2:
-            return False
-        
-        timestamp, provided_signature = parts
-        # Token expiration: 24 hours
-        token_time = int(timestamp)
-        current_time = int(datetime.now(timezone.utc).timestamp())
-        
-        if current_time - token_time > 86400:  # 24 hours
-            logger.warning(f"Expired token for agent {agent_id}")
-            return False
-        
-        # Verify signature
-        message = f"{agent_id}:{timestamp}"
-        expected_signature = hmac.new(
-            AGENT_SECRET.encode(),
-            message.encode(),
-            hashlib.sha256
-        ).hexdigest()
-        
-        return hmac.compare_digest(provided_signature, expected_signature)
-    except Exception as e:
-        logger.error(f"Token verification failed: {e}")
-        return False
+        issued = int(ts)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid heartbeat timestamp")
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if abs(now_ts - issued) > max_skew_seconds:
+        raise HTTPException(status_code=401, detail="Heartbeat timestamp outside allowed window")
+    body = await request.body()
+    expected = _sign_agent_heartbeat_payload(agent_id, ts, nonce, body, token)
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=401, detail="Invalid heartbeat signature")
+    try:
+        nonces = db.agent_heartbeat_nonces
+        await nonces.create_index("expires_at", expireAfterSeconds=0)
+        await nonces.insert_one({
+            "_id": hashlib.sha256(f"{agent_id}:{nonce}".encode("utf-8")).hexdigest(),
+            "agent_id": agent_id,
+            "created_at": datetime.now(timezone.utc),
+            "expires_at": datetime.now(timezone.utc) + timedelta(seconds=max_skew_seconds * 2),
+        })
+    except Exception as exc:
+        if getattr(exc, "code", None) == 11000 or "duplicate key" in str(exc).lower():
+            raise HTTPException(status_code=409, detail="Replayed agent heartbeat")
+        raise HTTPException(status_code=503, detail="Heartbeat replay store unavailable")
 
 
 async def verify_agent_auth(
     request: Request,
     x_agent_id: Optional[str] = Header(None),
     x_agent_token: Optional[str] = Header(None),
-    x_enrollment_key: Optional[str] = Header(None)
+    x_enrollment_key: Optional[str] = Header(None),
 ) -> Dict:
-    """Dependency to verify agent authentication"""
+    """Dependency to verify agent authentication (fail-closed; no trusted-network bypass)."""
     client_ip = request.client.host if request.client else "unknown"
-    
-    # Check if IP is trusted (allows initial enrollment from private networks)
     is_trusted_network = _is_ip_trusted(client_ip)
-    
-    # For registration with enrollment key (first-time setup)
+
+    # For registration with dedicated enrollment key (first-time setup or re-enrollment)
     if x_enrollment_key:
-        if hmac.compare_digest(x_enrollment_key, AGENT_SECRET):
+        enrollment_secret = os.environ.get("SERAPH_ENROLLMENT_KEY") or os.environ.get("ENROLLMENT_KEY") or ENROLLMENT_SECRET
+        if not enrollment_secret:
+            raise HTTPException(status_code=503, detail="Agent enrollment key is not configured")
+        if hmac.compare_digest(x_enrollment_key, enrollment_secret):
             return {"type": "enrollment", "ip": client_ip, "trusted": is_trusted_network}
         raise HTTPException(status_code=403, detail="Invalid enrollment key")
-    
-    # For ongoing agent authentication
+
+    # For ongoing agent authentication via per-agent hashed bearer token
     if x_agent_id and x_agent_token:
-        if _verify_agent_token(x_agent_id, x_agent_token):
-            # Also verify agent is registered
-            agent = await db.unified_agents.find_one({"agent_id": x_agent_id})
-            if agent:
-                return {
-                    "type": "authenticated",
-                    "agent_id": x_agent_id,
-                    "ip": client_ip,
-                    "trusted": is_trusted_network
-                }
-            raise HTTPException(status_code=404, detail="Agent not registered")
+        agent = await _verify_agent_token(x_agent_id, x_agent_token)
+        if agent:
+            return {
+                "type": "authenticated",
+                "agent_id": x_agent_id,
+                "token": x_agent_token,
+                "ip": client_ip,
+                "trusted": is_trusted_network,
+            }
         raise HTTPException(status_code=401, detail="Invalid agent token")
-    
-    # Allow from trusted networks for backwards compatibility (with warning)
-    if is_trusted_network:
-        logger.warning(f"Agent request from {client_ip} without auth - allowed from trusted network")
-        return {"type": "trusted_network", "ip": client_ip, "trusted": True}
-    
+
     raise HTTPException(status_code=401, detail="Agent authentication required")
 
 
@@ -523,6 +594,8 @@ class AgentRegistrationModel(BaseModel):
     version: str
     capabilities: List[str] = []
     config: Optional[Dict[str, Any]] = None
+    config_version: Optional[str] = None
+    config_sha256: Optional[str] = None
     local_ui_url: Optional[str] = None  # URL of the agent's built-in local web UI
     # Optional workload identity anchors (for constitutional→kernel friend/foe)
     node_id: Optional[str] = None
@@ -645,6 +718,8 @@ class AgentHeartbeatModel(BaseModel):
     edm_hits: List[EDMHitTelemetryModel] = []
     # Structured monitor telemetry
     monitors: Optional[MonitorsTelemetry] = None
+    # Canonical flexible monitor census for the full endpoint sensorium.
+    monitor_fleet: Optional[Dict[str, Dict[str, Any]]] = None
     local_ui_url: Optional[str] = None  # URL of the agent's built-in local web UI
     # Optional workload identity anchors (for constitutional→kernel friend/foe)
     node_id: Optional[str] = None
@@ -736,11 +811,16 @@ class AgentHeartbeatModel(BaseModel):
     edm_hits: List[EDMHitTelemetryModel] = []
     # Structured monitor telemetry
     monitors: Optional[MonitorsTelemetry] = None
+    # Canonical flexible monitor census for the full endpoint sensorium.
+    monitor_fleet: Optional[Dict[str, Dict[str, Any]]] = None
     local_ui_url: Optional[str] = None  # URL of the agent's built-in local web UI
     # Optional workload identity anchors (for constitutional→kernel friend/foe)
     node_id: Optional[str] = None
     executable_path: Optional[str] = None
     workload_hash: Optional[str] = None
+    config_version: Optional[str] = None
+    config_sha256: Optional[str] = None
+    config: Optional[Dict[str, Any]] = None
 
 
 AgentHeartbeatModel.model_rebuild()
@@ -975,11 +1055,17 @@ async def register_agent(
     # Log authentication method
     logger.info(f"Agent registration attempt: {agent.agent_id} via {auth['type']} from {auth['ip']}")
     
+    if auth.get("type") != "enrollment" and auth.get("agent_id") != agent.agent_id:
+        raise HTTPException(status_code=403, detail="Enrollment key or matching agent credential required")
+
     # Check if already exists
     existing = await db.unified_agents.find_one({"agent_id": agent.agent_id})
-    
-    # Generate auth token for the agent
+
+    # Generate high-entropy per-agent bearer token; store only its SHA-256 digest
     agent_token = _generate_agent_token(agent.agent_id)
+    token_digest = _agent_token_digest(agent_token)
+    cfg_sha = agent.config_sha256 or _compute_config_sha256(agent.config)
+    cfg_ver = agent.config_version or "v1"
     
     if existing:
         # Update existing agent
@@ -992,6 +1078,13 @@ async def register_agent(
                 "version": agent.version,
                 "capabilities": agent.capabilities,
                 "config": agent.config,
+                "config_version": cfg_ver,
+                "config_sha256": cfg_sha,
+                "expected_config_version": existing.get("expected_config_version") or cfg_ver,
+                "expected_config_sha256": existing.get("expected_config_sha256") or cfg_sha,
+                "auth_token_sha256": token_digest,
+                "drift_detected": False,
+                "drift_fields": [],
                 "status": "online",
                 "last_heartbeat": datetime.now(timezone.utc).isoformat(),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1040,6 +1133,13 @@ async def register_agent(
         "version": agent.version,
         "capabilities": agent.capabilities,
         "config": agent.config or {},
+        "config_version": cfg_ver,
+        "config_sha256": cfg_sha,
+        "expected_config_version": cfg_ver,
+        "expected_config_sha256": cfg_sha,
+        "auth_token_sha256": token_digest,
+        "drift_detected": False,
+        "drift_fields": [],
         "status": "online",
         "registered_at": datetime.now(timezone.utc).isoformat(),
         "last_heartbeat": datetime.now(timezone.utc).isoformat(),
@@ -1094,13 +1194,23 @@ async def agent_heartbeat(
 ):
     """Receive heartbeat from an agent (authenticated)"""
     
-    # Verify agent_id matches if authenticated
-    if auth.get('agent_id') and auth['agent_id'] != agent_id:
-        raise HTTPException(status_code=403, detail="Agent ID mismatch")
-    
+    # Heartbeats require per-agent authenticated credentials (never enrollment key)
+    if auth.get("type") != "authenticated" or auth.get("agent_id") != agent_id:
+        raise HTTPException(status_code=403, detail="Authenticated agent credential required for heartbeat")
+    await _verify_agent_heartbeat_signature(request, agent_id, auth["token"])
+
     agent = await db.unified_agents.find_one({"agent_id": agent_id})
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found. Please register first.")
+
+    drift_info = _evaluate_agent_config_drift(
+        expected_version=agent.get("expected_config_version") or agent.get("config_version"),
+        expected_sha256=agent.get("expected_config_sha256") or agent.get("config_sha256"),
+        expected_config=agent.get("expected_config") or agent.get("config"),
+        reported_version=heartbeat.config_version,
+        reported_sha256=heartbeat.config_sha256,
+        reported_config=heartbeat.config,
+    )
     
     # Update agent status
     update_data = {
@@ -1112,6 +1222,10 @@ async def agent_heartbeat(
         "threat_count": heartbeat.threat_count or 0,
         "network_connections": heartbeat.network_connections,
         "last_ip": auth['ip'],
+        "drift_detected": drift_info["drift_detected"],
+        "drift_fields": drift_info["drift_fields"],
+        **({"config_version": heartbeat.config_version} if heartbeat.config_version else {}),
+        **({"config_sha256": heartbeat.config_sha256} if heartbeat.config_sha256 else {}),
         **({"node_id": heartbeat.node_id} if heartbeat.node_id else {}),
         **({"executable_path": heartbeat.executable_path} if heartbeat.executable_path else {}),
         **({"workload_hash": heartbeat.workload_hash} if heartbeat.workload_hash else {}),
@@ -1189,7 +1303,92 @@ async def agent_heartbeat(
                 monitor_doc[monitor_name] = monitor_data.model_dump()
         
         await db.agent_monitor_telemetry.insert_one(monitor_doc)
-    
+
+    # Canonical full-fleet telemetry. Unlike the legacy ten-slot schema,
+    # this preserves every monitor surface and its implementation kind/state.
+    if heartbeat.monitor_fleet:
+        fleet_doc = {
+            "agent_id": agent_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "fleet_total": len(heartbeat.monitor_fleet),
+            "monitors": heartbeat.monitor_fleet,
+        }
+        await db.agent_monitor_fleet.insert_one(fleet_doc)
+        update_data["monitor_fleet_summary"] = {
+            name: {
+                "kind": data.get("kind"),
+                "enabled": data.get("enabled"),
+                "state": data.get("state"),
+            }
+            for name, data in heartbeat.monitor_fleet.items()
+        }
+        update_data["monitor_fleet_total"] = len(heartbeat.monitor_fleet)
+        await db.unified_agents.update_one(
+            {"agent_id": agent_id},
+            {"$set": {
+                "monitor_fleet_summary": update_data["monitor_fleet_summary"],
+                "monitor_fleet_total": update_data["monitor_fleet_total"],
+            }}
+        )
+
+    # Canonical endpoint evidence fan-out.
+    # Emit only when endpoint state materially changes.
+    previous_fleet = agent.get("monitor_fleet_summary") or {}
+    current_fleet = update_data.get("monitor_fleet_summary") or previous_fleet
+
+    endpoint_changed = any([
+        int(agent.get("threat_count") or 0) != int(heartbeat.threat_count or 0),
+        int(agent.get("network_connections") or 0) != int(heartbeat.network_connections or 0),
+        current_fleet != previous_fleet,
+    ])
+
+    if endpoint_changed:
+        try:
+            try:
+                from services.world_events import emit_world_event
+            except Exception:
+                from backend.services.world_events import emit_world_event
+
+            endpoint_evidence = {
+                "schema": "seraph.endpoint.evidence.v1",
+                "source_kind": "unified_agent",
+                "agent_id": agent_id,
+                "node_id": heartbeat.node_id or agent.get("node_id"),
+                "hostname": agent.get("hostname"),
+                "platform": agent.get("platform"),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "threat_count": heartbeat.threat_count or 0,
+                "network_connections": heartbeat.network_connections,
+                "cpu_usage": heartbeat.cpu_usage,
+                "memory_usage": heartbeat.memory_usage,
+                "disk_usage": heartbeat.disk_usage,
+                "monitor_fleet_total": len(heartbeat.monitor_fleet or {}),
+                "monitor_fleet_summary": current_fleet,
+                "world_fanout_status": "pending",
+            }
+            await db.agent_endpoint_evidence.insert_one(endpoint_evidence)
+
+            try:
+                from services.agent_observation_fabric import AgentEndpointObservationBridge
+            except Exception:
+                from backend.services.agent_observation_fabric import AgentEndpointObservationBridge
+            await AgentEndpointObservationBridge(db).drain()
+
+            await emit_world_event(
+                db,
+                event_type="endpoint_evidence_observed",
+                entity_refs=[agent_id],
+                payload={
+                    key: value
+                    for key, value in endpoint_evidence.items()
+                    if key not in {"_id", "world_fanout_status", "observation_id"}
+                },
+                source="unified_agent",
+                trigger_triune=False,
+            )
+        except Exception as e:
+            logger.exception("endpoint evidence fan-out failed: %s", e)
+
     # Get queued commands for this agent
     commands = agent_ws_manager.get_queued_commands(agent_id)
     
@@ -1270,6 +1469,35 @@ async def list_unified_agents(
         "full": full,
     }
 
+
+
+
+@router.get("/agents/drift")
+async def get_agents_config_drift():
+    """Wazuh-style fleet configuration drift summary across enrolled agents."""
+    agents = await db.unified_agents.find({}, {"_id": 0, "auth_token_sha256": 0}).to_list(1000)
+    drifted = []
+    in_sync = 0
+    for a in agents:
+        if a.get("drift_detected"):
+            drifted.append({
+                "agent_id": a.get("agent_id"),
+                "hostname": a.get("hostname"),
+                "config_version": a.get("config_version"),
+                "expected_config_version": a.get("expected_config_version"),
+                "config_sha256": a.get("config_sha256"),
+                "expected_config_sha256": a.get("expected_config_sha256"),
+                "drift_fields": a.get("drift_fields", []),
+                "last_heartbeat": a.get("last_heartbeat"),
+            })
+        else:
+            in_sync += 1
+    return {
+        "total_agents": len(agents),
+        "in_sync_count": in_sync,
+        "drifted_count": len(drifted),
+        "drifted_agents": drifted,
+    }
 
 @router.get("/agents/{agent_id}")
 async def get_unified_agent(
@@ -1419,6 +1647,11 @@ async def _dispatch_agent_command(
         "issued_by": issued_by,
     }
 
+    try:
+        from backend.services.otel_tracing import inject_trace_context
+        inject_trace_context(command_data)
+    except Exception:
+        pass
     sent = await agent_ws_manager.send_command(agent_id, command_data)
     await db.agent_commands.insert_one({
         **command_data,
@@ -3144,8 +3377,22 @@ async def get_unified_stats(current_user: dict = Depends(get_current_user)):
 
 @router.websocket("/ws/agent/{agent_id}")
 async def websocket_agent_endpoint(websocket: WebSocket, agent_id: str):
-    """WebSocket endpoint for real-time agent communication"""
-    
+    """Authenticated WebSocket endpoint for real-time agent communication"""
+    token = websocket.headers.get("x-agent-token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+    if not token:
+        token = websocket.query_params.get("token")
+    try:
+        agent_doc = await _verify_agent_token(agent_id, token or "")
+    except HTTPException:
+        agent_doc = None
+    if not agent_doc:
+        await websocket.close(code=4401, reason="Agent authentication required")
+        return
+
     await agent_ws_manager.connect(agent_id, websocket)
     
     # Update agent status

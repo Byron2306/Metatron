@@ -159,6 +159,7 @@ class Playbook:
     is_template: bool = False
     template_id: Optional[str] = None  # If cloned from a template
     tags: List[str] = field(default_factory=list)
+    escalation_level: DefenseEscalationLevel = DefenseEscalationLevel.OBSERVE
     mitre_techniques: List[str] = field(default_factory=list)
     state_transition_log: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -204,6 +205,10 @@ class PlaybookExecution:
     ai_confidence: Optional[float] = None
     quarantine_refs: List[str] = field(default_factory=list)  # Links to quarantined items
     forensics_refs: List[str] = field(default_factory=list)   # Links to forensics data
+    semantic_response_state: str = "OBSERVE"
+    requested_response: Dict[str, Any] = field(default_factory=dict)
+    orchestration_receipt: Dict[str, Any] = field(default_factory=dict)
+    actual_effect_receipt: Dict[str, Any] = field(default_factory=dict)
     state_transition_log: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self):
@@ -378,6 +383,155 @@ class SOAREngine:
             path.write_text(json.dumps(list(by_id.values()), indent=2), encoding="utf-8")
         except Exception:
             return
+
+    def _semantic_response_state(self, playbook: Playbook) -> str:
+        return str(playbook.escalation_level.value or "observe").upper()
+
+    def _requested_response_receipt(
+        self,
+        playbook: Playbook,
+        event: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return {
+            "schema": "seraph.soar.requested_response.v1",
+            "semantic_state": self._semantic_response_state(playbook),
+            "escalation_level": playbook.escalation_level.value,
+            "playbook_id": playbook.id,
+            "trigger_type": event.get("trigger_type"),
+            "host_id": event.get("host_id") or event.get("agent_id"),
+            "session_id": event.get("session_id"),
+        }
+
+    def _orchestration_receipt(self, execution: "PlaybookExecution") -> Dict[str, Any]:
+        steps_total = len(execution.step_results)
+        steps_completed = sum(1 for step in execution.step_results if step.get("status") == "completed")
+        steps_failed = sum(1 for step in execution.step_results if step.get("status") == "failed")
+        steps_denied = sum(1 for step in execution.step_results if step.get("status") == "denied")
+        steps_queued = sum(1 for step in execution.step_results if step.get("status") == "queued")
+        return {
+            "schema": "seraph.soar.orchestration_receipt.v1",
+            "execution_id": execution.id,
+            "playbook_id": execution.playbook_id,
+            "status": execution.status.value,
+            "started_at": execution.started_at,
+            "completed_at": execution.completed_at,
+            "steps_total": steps_total,
+            "steps_completed": steps_completed,
+            "steps_failed": steps_failed,
+            "steps_denied": steps_denied,
+            "steps_queued": steps_queued,
+        }
+
+    @staticmethod
+    def _effect_outcome(result: Dict[str, Any]) -> str:
+        status = str(result.get("status") or "").strip().lower()
+        if status == "denied":
+            return "denied"
+        if status in {"queued", "pending", "awaiting_approval"}:
+            return "queued"
+        if status in {"failed", "error"}:
+            return "failed"
+        if status == "indeterminate" and "mcp_result" in result:
+            return "indeterminate"
+        return "applied"
+
+    def _actual_effect_receipt(self, execution: "PlaybookExecution") -> Dict[str, Any]:
+        reported_actions: List[str] = []
+        reported_statuses: List[Dict[str, Any]] = []
+        effects: List[Dict[str, Any]] = []
+        for step in execution.step_results:
+            action = step.get("action")
+            if action:
+                reported_actions.append(str(action))
+            result = step.get("result") if isinstance(step.get("result"), dict) else {}
+            outcome = self._effect_outcome(result) if result else "failed"
+            verification = str(result.get("effect_verification") or "").strip().lower()
+            if outcome == "denied":
+                verification = "not_applied"
+            elif outcome == "queued":
+                verification = "pending"
+            elif outcome == "failed":
+                verification = "failed"
+            elif verification not in {"verified", "externally_verified"}:
+                verification = "unverified"
+
+            authority = None
+            if result.get("gate_status") is not None:
+                authority = "outbound_gate"
+            elif result.get("mcp_status") is not None or result.get("mcp_tool_id") is not None:
+                authority = "mcp"
+
+            reason = (
+                result.get("gate_message")
+                or result.get("mcp_message")
+                or result.get("error")
+                or step.get("error")
+            )
+            reported_statuses.append({
+                "step": step.get("step"),
+                "action": action,
+                "orchestration_status": step.get("status"),
+                "reported_effect_status": result.get("status"),
+            })
+            effects.append({
+                "step": step.get("step"),
+                "action": action,
+                "orchestration_status": step.get("status"),
+                "reported_effect_status": result.get("status"),
+                "outcome": outcome,
+                "verification": verification,
+                "authority": authority,
+                "reason": reason,
+                "action_id": result.get("action_id"),
+                "queue_id": result.get("queue_id"),
+            })
+
+        counts = {
+            "attempted": len(effects),
+            "applied": sum(1 for effect in effects if effect["outcome"] == "applied"),
+            "denied": sum(1 for effect in effects if effect["outcome"] == "denied"),
+            "queued": sum(1 for effect in effects if effect["outcome"] == "queued"),
+            "failed": sum(1 for effect in effects if effect["outcome"] == "failed"),
+            "verified": sum(1 for effect in effects if effect["verification"] in {"verified", "externally_verified"}),
+            "unverified": sum(1 for effect in effects if effect["verification"] == "unverified"),
+        }
+        if effects and all(effect["outcome"] == "indeterminate" for effect in effects):
+            effect_verification = "indeterminate"
+        elif any(effect["outcome"] == "indeterminate" for effect in effects):
+            effect_verification = "partial"
+        elif counts["attempted"] and counts["denied"] == counts["attempted"]:
+            effect_verification = "denied"
+        elif counts["attempted"] and counts["failed"] == counts["attempted"]:
+            effect_verification = "failed"
+        elif counts["attempted"] and counts["queued"] == counts["attempted"]:
+            effect_verification = "pending"
+        elif counts["denied"] or counts["queued"] or counts["failed"]:
+            effect_verification = "partial"
+        elif counts["attempted"] and counts["verified"] == counts["attempted"]:
+            effect_verification = "verified"
+        else:
+            effect_verification = "not_verified"
+
+        requested_vs_actual = {
+            "state": effect_verification,
+            "requested_actions": reported_actions,
+            "applied_actions": [effect["action"] for effect in effects if effect["outcome"] == "applied"],
+            "denied_actions": [effect["action"] for effect in effects if effect["outcome"] == "denied"],
+            "queued_actions": [effect["action"] for effect in effects if effect["outcome"] == "queued"],
+            "failed_actions": [effect["action"] for effect in effects if effect["outcome"] == "failed"],
+        }
+        return {
+            "schema": "seraph.soar.actual_effect_receipt.v1",
+            "execution_id": execution.id,
+            "playbook_id": execution.playbook_id,
+            "effect_verification": effect_verification,
+            "requires_external_confirmation": bool(counts["unverified"] or counts["queued"]),
+            "effect_counts": counts,
+            "requested_vs_actual": requested_vs_actual,
+            "effects": effects,
+            "reported_step_actions": reported_actions,
+            "reported_step_statuses": reported_statuses,
+        }
 
     def _write_trace_artifact(self, trace: Optional[Dict[str, Any]], execution_id: str) -> None:
         if not trace:
@@ -618,7 +772,8 @@ class SOAREngine:
                     timeout=30
                 )
             ],
-            tags=["ai_defense", "recon", "level_1", "degrade"]
+            tags=["ai_defense", "recon", "level_1", "degrade"],
+            escalation_level=DefenseEscalationLevel.DEGRADE
         )
         
         # =====================================================================
@@ -680,7 +835,8 @@ class SOAREngine:
                     timeout=30
                 )
             ],
-            tags=["ai_defense", "credential_access", "level_2", "deceive"]
+            tags=["ai_defense", "credential_access", "level_2", "deceive"],
+            escalation_level=DefenseEscalationLevel.DECEIVE
         )
         
         # =====================================================================
@@ -749,7 +905,8 @@ class SOAREngine:
                     timeout=30
                 )
             ],
-            tags=["ai_defense", "lateral_movement", "level_3", "contain"]
+            tags=["ai_defense", "lateral_movement", "level_3", "contain"],
+            escalation_level=DefenseEscalationLevel.CONTAIN
         )
         
         # =====================================================================
@@ -814,7 +971,8 @@ class SOAREngine:
                     timeout=30
                 )
             ],
-            tags=["ai_defense", "exfiltration", "level_4", "isolate"]
+            tags=["ai_defense", "exfiltration", "level_4", "isolate"],
+            escalation_level=DefenseEscalationLevel.ISOLATE
         )
         
         # =====================================================================
@@ -900,7 +1058,8 @@ class SOAREngine:
                     timeout=30
                 )
             ],
-            tags=["ai_defense", "eradication", "level_5", "critical"]
+            tags=["ai_defense", "eradication", "level_5", "critical"],
+            escalation_level=DefenseEscalationLevel.ERADICATE
         )
         
         # =====================================================================
@@ -1384,27 +1543,54 @@ class SOAREngine:
         return False
     
     def matches_trigger(self, playbook: Playbook, event: Dict) -> bool:
-        """Check if an event matches a playbook's trigger conditions"""
+        """Check if an event strictly matches a playbook's trigger contract."""
         if playbook.status != PlaybookStatus.ACTIVE:
             return False
-        
-        # Check trigger type
+
+        # Trigger type is mandatory and must match exactly.
         event_trigger = event.get("trigger_type")
-        if event_trigger and event_trigger != playbook.trigger.value:
+        if not event_trigger:
             return False
-        
-        # Check conditions
+        if event_trigger != playbook.trigger.value:
+            return False
+
+        # Every declared trigger condition is mandatory.
         for key, allowed_values in playbook.trigger_conditions.items():
+            if key not in event:
+                return False
+
             event_value = event.get(key)
-            if event_value and allowed_values:
-                if isinstance(allowed_values, list):
-                    if event_value not in allowed_values:
-                        return False
-                elif event_value != allowed_values:
+
+            if isinstance(allowed_values, list):
+                if event_value not in allowed_values:
                     return False
-        
+            elif event_value != allowed_values:
+                return False
+
         return True
     
+
+    async def execute_typed_connector(
+        self,
+        connector_name: str,
+        payload: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        db: Any = None,
+    ) -> Dict[str, Any]:
+        """Execute a registered Shuffle-style typed, idempotent SOAR connector."""
+        try:
+            from services.soar_connectors import soar_connector_registry
+        except ImportError:
+            from backend.services.soar_connectors import soar_connector_registry
+        receipt = await soar_connector_registry.execute(
+            connector_name,
+            payload,
+            idempotency_key=idempotency_key,
+            db=db,
+        )
+        return receipt.model_dump()
+
     async def execute_playbook(self, playbook_id: str, event: Dict, db=None) -> PlaybookExecution:
         """Execute a playbook"""
         playbook = self.playbooks.get(playbook_id)
@@ -1423,7 +1609,10 @@ class SOAREngine:
             playbook_name=playbook.name,
             trigger_event=enriched_event,
             status=ExecutionStatus.RUNNING,
-            started_at=datetime.now(timezone.utc).isoformat()
+            started_at=datetime.now(timezone.utc).isoformat(),
+            escalation_level=playbook.escalation_level,
+            semantic_response_state=self._semantic_response_state(playbook),
+            requested_response=self._requested_response_receipt(playbook, enriched_event),
         )
 
         trace_id = None
@@ -1456,8 +1645,13 @@ class SOAREngine:
                         span_id = None
 
                 result = await self._execute_action(step, enriched_event, execution_id=execution.id, db=db)
-                step_result["status"] = "completed"
                 step_result["result"] = result
+                effect_outcome = self._effect_outcome(result)
+                step_result["status"] = (
+                    "completed" if effect_outcome == "applied" else effect_outcome
+                )
+                if effect_outcome in {"denied", "queued", "failed", "indeterminate"}:
+                    all_success = False
                 step_result["completed_at"] = datetime.now(timezone.utc).isoformat()
 
                 if tamper_evident_telemetry is not None and trace_id and span_id:
@@ -1470,7 +1664,7 @@ class SOAREngine:
                                 "execution_id": execution.id,
                                 "playbook_id": playbook_id,
                                 "action": step.action.value,
-                                "status": "completed",
+                                "status": step_result["status"],
                                 "result": result,
                             },
                             agent_id=str(enriched_event.get("host_id") or enriched_event.get("agent_id") or "soar"),
@@ -1552,6 +1746,8 @@ class SOAREngine:
             )
         
         execution.completed_at = datetime.now(timezone.utc).isoformat()
+        execution.orchestration_receipt = self._orchestration_receipt(execution)
+        execution.actual_effect_receipt = self._actual_effect_receipt(execution)
         
         # Update playbook stats
         playbook.execution_count += 1
@@ -1571,6 +1767,42 @@ class SOAREngine:
             except Exception:
                 trace = None
             self._write_trace_artifact(trace, execution.id)
+
+        # Durable canonical execution receipt.
+        # Upsert by execution ID so retries cannot create duplicate SOAR records.
+        if db is not None:
+            try:
+                persisted = json.loads(
+                    json.dumps(
+                        asdict(execution),
+                        default=lambda o: o.value if isinstance(o, Enum) else str(o),
+                    )
+                )
+                await db.soar_executions.replace_one(
+                    {"id": execution.id},
+                    persisted,
+                    upsert=True,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"SOAR execution persistence failed for {execution.id}: {e}"
+                )
+
+        # Hand every durable response receipt to the canonical observation rail.
+        # Failure is retryable through IntegrationObservationBridge.ingest_soar_executions.
+        if db is not None:
+            try:
+                from backend.services.integration_observation_fabric import (
+                    IntegrationObservationBridge,
+                )
+
+                await IntegrationObservationBridge(db).ingest_soar_executions(
+                    execution_id=execution.id,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"SOAR response evidence handoff failed for {execution.id}: {e}"
+                )
         
         return execution
     
@@ -1670,20 +1902,23 @@ class SOAREngine:
             
             if mcp_result.get("status") == "denied":
                 logger.warning(
-                    f"SOAR deception action {action.value} denied by MCP: {mcp_result.get('message')}"
+                    f"SOAR deception action {action.value} denied by MCP: "
+                    f"{mcp_result.get('message') or mcp_result.get('error')}"
                 )
                 return {
                     "action": action.value,
                     "status": "denied",
                     "mcp_status": mcp_result.get("status"),
-                    "mcp_message": mcp_result.get("message"),
+                    "mcp_message": mcp_result.get("message") or mcp_result.get("error"),
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
             
-            # MCP execution succeeded - return the result
+            status = str(mcp_result.get("status") or "").strip().lower()
+            if status not in {"completed", "denied", "failed", "error", "queued", "pending", "awaiting_approval"}:
+                status = "indeterminate"
             return {
                 "action": action.value,
-                "status": "completed",
+                "status": status,
                 "mcp_tool_id": deception_actions[action],
                 "mcp_result": mcp_result,
                 "timestamp": datetime.now(timezone.utc).isoformat()
@@ -2208,49 +2443,106 @@ class SOAREngine:
         event: Dict,
     ) -> Dict:
         """
-        Execute a tool via MCP for proper audit trail and governance.
-        
-        Returns MCP execution result dict.
+        Execute through the canonical MCP TOOL_REQUEST authority path.
+
+        SOAR does not invoke handlers directly and does not use a parallel
+        root-level MCP compatibility implementation.
         """
         try:
-            # Import MCP server singleton
-            import sys
-            import os
-            # Add root directory to path so we can import mcp_server
-            root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root_dir not in sys.path:
-                sys.path.insert(0, root_dir)
-            
-            import mcp_server
-            mcp_instance = mcp_server.mcp_server
-            
-            # Execute via MCP tool bus
-            result = await mcp_instance.execute_tool(
-                tool_id=tool_id,
-                parameters=params,
-                context={
+            from backend.services.mcp_server import (
+                mcp_server,
+                MCPMessageType,
+            )
+
+            token_id = (
+                event.get("token_id")
+                or event.get("capability_token_id")
+                or params.get("_token_id")
+            )
+            principal_identity = (
+                event.get("principal_identity")
+                or params.get("_principal_identity")
+                or "spiffe://seraph/soar"
+            )
+
+            target = str(
+                event.get("target")
+                or event.get("host_id")
+                or params.get("target")
+                or tool_id
+            )
+
+            payload = {
+                "params": params,
+                "token_id": token_id,
+                "principal_identity": principal_identity,
+                "action": str(
+                    event.get("capability_action")
+                    or params.get("_action")
+                    or "execute"
+                ),
+                "target": target,
+                "policy_decision_id": (
+                    event.get("policy_decision_id")
+                    or event.get("decision_id")
+                ),
+                "queue_id": event.get("queue_id"),
+                "source_context": {
                     "source": "soar_engine",
                     "event_type": event.get("event_type"),
                     "execution_id": event.get("execution_id"),
                     "session_id": event.get("session_id"),
                     "host_id": event.get("host_id"),
-                }
-            )
-            
-            return {
-                "status": "completed",
-                "mcp_tool_id": tool_id,
-                "result": result,
+                },
             }
-            
+
+            message = mcp_server.create_message(
+                message_type=MCPMessageType.TOOL_REQUEST,
+                source="service:soar",
+                destination=tool_id,
+                payload=payload,
+                trace_id=(
+                    event.get("trace_id")
+                    or event.get("execution_id")
+                    or event.get("session_id")
+                ),
+            )
+
+            response = await mcp_server.handle_message(message)
+
+            if response.message_type == MCPMessageType.ERROR:
+                return {
+                    "status": "denied",
+                    "mcp_tool_id": tool_id,
+                    "error": response.payload.get("error"),
+                    "mcp_response": response.payload,
+                }
+
+            response_status = str(
+                response.payload.get("status") or "unknown"
+            )
+
+            return {
+                "status": response_status,
+                "mcp_tool_id": tool_id,
+                "execution_id": response.payload.get("execution_id"),
+                "result": response.payload.get("output"),
+                "error": response.payload.get("error"),
+                "audit_hash": response.payload.get("audit_hash"),
+                "mcp_response": response.payload,
+            }
+
         except Exception as e:
-            logger.error(f"MCP execution failed for {tool_id}: {e}")
+            logger.exception(
+                "Canonical MCP execution failed for %s",
+                tool_id,
+            )
             return {
                 "status": "failed",
                 "mcp_tool_id": tool_id,
                 "error": str(e),
             }
-    
+
     def _update_escalation_state(
         self,
         host_id: str,
@@ -2331,7 +2623,11 @@ class SOAREngine:
         logger.info(f"SOAR Pipeline: Advanced {item_id} from {old_stage} to {new_stage}")
         return item.to_dict()
 
-    async def trigger_playbooks(self, event: Dict) -> List[PlaybookExecution]:
+    async def trigger_playbooks(
+        self,
+        event: Dict,
+        db=None,
+    ) -> List[PlaybookExecution]:
         """Trigger all matching playbooks for an event"""
         executions = []
         

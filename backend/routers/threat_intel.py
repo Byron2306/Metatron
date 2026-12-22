@@ -3,7 +3,7 @@ Threat Intelligence Router
 """
 from fastapi import APIRouter, HTTPException, Depends
 from typing import Optional, List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .dependencies import get_current_user, check_permission
 
@@ -25,11 +25,11 @@ except ImportError:
 router = APIRouter(prefix="/threat-intel", tags=["Threat Intelligence"])
 
 class IOCCheckRequest(BaseModel):
-    value: str
+    value: str = Field(..., min_length=1, max_length=2048)
     ioc_type: Optional[str] = None
 
 class BulkIOCCheckRequest(BaseModel):
-    values: List[str]
+    values: List[str] = Field(..., min_length=1, max_length=100)
     ioc_type: Optional[str] = None
 
 @router.get("/stats")
@@ -50,7 +50,8 @@ async def check_indicator(request: IOCCheckRequest, current_user: dict = Depends
         "matched": match.matched,
         "query_value": match.query_value,
         "query_type": match.query_type,
-        "matched_at": match.matched_at
+        "matched_at": match.matched_at,
+        "feed_health": match.feed_health,
     }
     
     if match.indicator:
@@ -69,7 +70,8 @@ async def check_indicators_bulk(request: BulkIOCCheckRequest, current_user: dict
         result = {
             "matched": match.matched,
             "query_value": match.query_value,
-            "query_type": match.query_type
+            "query_type": match.query_type,
+            "feed_health": match.feed_health,
         }
         if match.indicator:
             from dataclasses import asdict
@@ -145,3 +147,42 @@ async def search_academic_research(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Research search failed: {str(e)}")
+
+
+class IOCSightingRequest(BaseModel):
+    value: str = Field(..., min_length=1, max_length=2048)
+    sighting_type: int = Field(..., ge=0, le=2, description="0=positive, 1=false-positive, 2=expiration")
+    ioc_type: Optional[str] = None
+    reason: str = Field(default="", max_length=512)
+
+
+@router.post("/sighting")
+async def record_ioc_sighting(
+    request: IOCSightingRequest,
+    current_user: dict = Depends(check_permission("write")),
+):
+    """Record a MISP-style IOC sighting (0=positive, 1=false-positive, 2=expiration soft-withdrawal)."""
+    return await threat_intel.record_sighting(
+        request.value,
+        request.sighting_type,
+        ioc_type=request.ioc_type,
+        source=str(current_user.get("email") or "analyst"),
+        reason=request.reason,
+    )
+
+
+@router.post("/warninglist/check")
+async def check_warninglist(
+    request: IOCCheckRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Check whether an IOC is protected by SERAPH built-in MISP warninglists."""
+    from threat_intel import warninglist_matches
+    ioc_type = request.ioc_type or threat_intel._detect_ioc_type(request.value.strip().lower())
+    hit = warninglist_matches(ioc_type, request.value)
+    return {
+        "value": request.value,
+        "ioc_type": ioc_type,
+        "protected": hit is not None,
+        "warninglist": hit,
+    }

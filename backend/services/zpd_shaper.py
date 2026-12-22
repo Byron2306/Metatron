@@ -76,8 +76,16 @@ class ResponseParameters(BaseModel):
 
 class ZPDShaper:
     def estimate_zpd(self, resonance_profile=None, calibration=None, encounter_history=None, current_topic="") -> ZPDEstimate:
-        resonance = (resonance_profile or {}).get("payload", resonance_profile or {})
-        cal = (calibration or {}).get("payload", calibration or {})
+        # Work on owned copies: topic heuristics must never mutate
+        # the caller's resonance or calibration evidence.
+        import copy
+
+        resonance = copy.deepcopy(
+            (resonance_profile or {}).get("payload", resonance_profile or {})
+        )
+        cal = copy.deepcopy(
+            (calibration or {}).get("payload", calibration or {})
+        )
         topic = current_topic.lower()
         
         # GAUNTLET ALIGNMENT HEURISTICS (Topic-based Boosting)

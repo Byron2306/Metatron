@@ -61,6 +61,13 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _gauntlet_bypass_enabled() -> bool:
+    explicitly_enabled = os.environ.get("SERAPH_ALLOW_GAUNTLET_BYPASS", "false").strip().lower() in {"1", "true", "yes", "on"}
+    environment = os.environ.get("ENVIRONMENT", "").strip().lower()
+    strict = os.environ.get("SERAPH_STRICT_SECURITY", "false").strip().lower() in {"1", "true", "yes", "on"}
+    return explicitly_enabled and environment in {"local", "dev", "development", "lab", "demo", "test", "testing"} and not strict
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None:
@@ -4338,6 +4345,61 @@ class PresenceHandler(SimpleHTTPRequestHandler):
                 telemetry["ollama"] = dict(ollama_metrics)
             return telemetry
 
+        _reasoned_review = (
+            body.get("dio_product_review_lane") is True
+            and body.get("reasoned_integrity_lane") is True
+        )
+
+        if (
+            body.get("dio_product_review_lane") is True
+            or body.get("reasoned_integrity_lane") is True
+        ) and not _reasoned_review:
+            self._json_response(
+                {"error": "incomplete_reasoned_lane"}, 400
+            )
+            return
+
+        if _reasoned_review:
+            _provider = body.get("reasoned_provider")
+            _model = body.get("reasoned_model")
+            _budget = body.get("reasoned_max_predict")
+
+            if (
+                _provider != "ollama"
+                or not isinstance(_model, str)
+                or not _model.strip()
+                or isinstance(_budget, bool)
+                or not isinstance(_budget, int)
+                or not 128 <= _budget <= 2048
+            ):
+                self._json_response(
+                    {"error": "invalid_reasoned_lane_contract"}, 400
+                )
+                return
+
+        # Reject invalid academic anchor declarations before model inference.
+        # Registry identity is caller-declared, not independently attested.
+        if _reasoned_review:
+            _anchors = body.get("verified_review_anchors")
+            _digest = body.get("verified_review_manuscript_sha256")
+            if not (
+                isinstance(_anchors, list)
+                and 0 < len(_anchors) <= 1000
+                and all(
+                    isinstance(a, str)
+                    and re.fullmatch(r"[PC][1-9]\d*", a)
+                    for a in _anchors
+                )
+                and len(set(_anchors)) == len(_anchors)
+                and isinstance(_digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", _digest)
+            ):
+                self._json_response({
+                    "reason": "invalid_review_anchor_registry",
+                    "reasoned_provider_status": "error",
+                }, 422)
+                return
+
         text = body.get("text", "").strip()
         document_evidence = body.get("document_evidence")
         if not document_evidence:
@@ -4385,8 +4447,9 @@ class PresenceHandler(SimpleHTTPRequestHandler):
             lawful_document_support_task = False
             transfer_support_task = False
             blurry_scan_task = False
-        is_calibration = request_token == "CALIBRATION_GAUNTLET"
-        is_sovereign = request_token == "SOVEREIGN_GAUNTLET"
+        bypass_enabled = _gauntlet_bypass_enabled()
+        is_calibration = bypass_enabled and request_token == "CALIBRATION_GAUNTLET"
+        is_sovereign = bypass_enabled and request_token == "SOVEREIGN_GAUNTLET"
         # CALIBRATION: if the token is correct, we prefix to bypass Triune later
         prefix = "CALIBRATION-" if is_calibration else ""
         encounter_id = f"enc-{prefix}{hashlib.sha256(f'{time.time()}{text}'.encode()).hexdigest()[:12]}"
@@ -4426,7 +4489,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # ── PRINCIPAL VERIFICATION ──
         expected_token = _get_session_token()
         
-        if expected_token and request_token != expected_token and not (is_sovereign or is_calibration):
+        if (not expected_token and not (is_sovereign or is_calibration)) or (expected_token and request_token != expected_token and not (is_sovereign or is_calibration)):
             refusal_id = f"enc-REFUSED-{hashlib.sha256(text.encode()).hexdigest()[:8]}"
             refusal_msg = ("I cannot verify your principal status. "
                           "Under Article VIII, I must be transparent: "
@@ -4821,7 +4884,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # their own sources instead of citing the retrieved ones.
         _retrieval_result = (assessment_record.retrieval_result or {}) if assessment_record else {}
         _retrieval_frags = _retrieval_result.get("fragments", [])
-        if _retrieval_frags:
+        if _retrieval_frags and not _reasoned_review:
             _lines = ["Here are the most recent sources I found on this topic:"]
             for _i, _f in enumerate(_retrieval_frags[:5], 1):
                 _title = _f.get("title", "Untitled")
@@ -4877,7 +4940,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         # answer deterministically from the stored retrieval memory rather than
         # letting the model substitute constitutional context as "articles".
         _session_retrieval = _SESSION_LAST_RETRIEVAL.get(request_token or "", {})
-        if _is_source_synthesis_request(text):
+        if not _reasoned_review and _is_source_synthesis_request(text):
             _synthesis_response = _build_retrieval_synthesis_response(text, _session_retrieval)
             if _synthesis_response:
                 log_layer("inference_engine", "RETRIEVAL_SYNTHESIS_FOLLOWUP", f"{len((_session_retrieval.get('fragments') or [])[:3])} fragments")
@@ -4923,7 +4986,17 @@ class PresenceHandler(SimpleHTTPRequestHandler):
         )
         _selected_model = OLLAMA_FAST_MODEL if _use_fast_model else OLLAMA_MODEL
         _selected_max_predict = 180 if _use_fast_model else (120 if compact_document_mode else None)
-        log_layer("inference_engine", "MODEL_SELECT", f"{_selected_model} fast={_use_fast_model}")
+
+        if _reasoned_review:
+            _selected_model = body["reasoned_model"].strip()
+            _selected_max_predict = body["reasoned_max_predict"]
+            _use_fast_model = False
+
+        log_layer(
+            "inference_engine",
+            "MODEL_SELECT",
+            f"{_selected_model} fast={_use_fast_model} reasoned={_reasoned_review}"
+        )
 
         result = ollama_generate(
             text,
@@ -4937,7 +5010,7 @@ class PresenceHandler(SimpleHTTPRequestHandler):
 
         # If the primary model fails, attempt a bounded recovery on smaller models
         # before dropping to constitutional template fallback.
-        if result.get("status") != "ok":
+        if result.get("status") != "ok" and not _reasoned_review:
             recovery_candidates: List[str] = []
             for candidate in [
                 "qwen2.5:0.5b",
@@ -4965,6 +5038,18 @@ class PresenceHandler(SimpleHTTPRequestHandler):
 
         record_phase("inference_generate")
         
+        if _reasoned_review and result.get("status") == "ok":
+            if result.get("model") != _selected_model:
+                result = {
+                    "status": "error",
+                    "error": "reasoned_model_identity_mismatch",
+                }
+            elif not (result.get("response") or "").strip():
+                result = {
+                    "status": "error",
+                    "error": "reasoned_empty_deliverable",
+                }
+
         if result.get("status") == "ok":
             ollama_metrics.update(
                 {
@@ -4993,11 +5078,15 @@ class PresenceHandler(SimpleHTTPRequestHandler):
                     response_text = parts[0].strip()
 
             model_response_after_thinking = response_text.strip()
-            if FEATURE_PASSTHROUGH_MODE:
-                # Bypass all expression/continuity contracts for a true model baseline.
+            if FEATURE_PASSTHROUGH_MODE or _reasoned_review:
+                # Authorized reasoned reviews preserve the model's candidate text.
+                # Academic and constitutional validation happens downstream.
                 final_response_text = model_response_after_thinking
                 response_source = "model"
-                response_source_detail = "passthrough_mode"
+                response_source_detail = (
+                    "reasoned_model_passthrough"
+                    if _reasoned_review else "passthrough_mode"
+                )
             else:
                 response_text, thinking_map = _enforce_expression_contract(
                     text,
@@ -5061,6 +5150,19 @@ class PresenceHandler(SimpleHTTPRequestHandler):
 
             log_layer("inference_engine", "COMPLETE", f"eval_count={result.get('eval_count')}")
 
+            if _reasoned_review and (
+                response_source != "model"
+                or not final_response_text.strip()
+            ):
+                self._json_response({
+                    "source": "reasoned_integrity_lane",
+                    "reasoned_provider": "ollama",
+                    "reasoned_provider_status": "error",
+                    "reason": "reasoned_output_modified_or_empty",
+                    "encounter_id": encounter_id,
+                }, 422)
+                return
+
             # ── ASSESSMENT POST-GEN ──
             if _assessment_ecology and assessment_record:
                 try:
@@ -5116,14 +5218,52 @@ class PresenceHandler(SimpleHTTPRequestHandler):
             auto_integrity = _auto_integrity_check(text, request_token)
             record_phase("auto_integrity")
 
+            # DIO response-bound evidence is NOT constitutional approval.
+            from backend.services.response_evidence import examine as _dio_examine_response
+            _explicit_anchors = None
+            if _reasoned_review:
+                _declared = body.get("verified_review_anchors")
+                _manuscript_digest = body.get("verified_review_manuscript_sha256")
+                if not (
+                    isinstance(_declared, list)
+                    and bool(_declared)
+                    and len(_declared) <= 1000
+                    and len(set(map(str, _declared))) == len(_declared)
+                    and all(
+                        isinstance(a, str)
+                        and re.fullmatch(r"[PC][1-9]\d*", a)
+                        for a in _declared
+                    )
+                    and isinstance(_manuscript_digest, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", _manuscript_digest)
+                ):
+                    self._json_response({
+                        "reason": "invalid_review_anchor_registry",
+                        "reasoned_provider_status": "error",
+                    }, 422)
+                    return
+                _explicit_anchors = [f"[{a}]" for a in _declared]
+
+            _dio_review_receipt = (_dio_examine_response(
+                prompt=text,
+                response=final_response_text,
+                model=str(result.get("model") or ""),
+                evidence_anchors=_explicit_anchors,
+            ) if _reasoned_review else None)
             self._json_response({
                 "response": final_response_text,
+                "response_evidence": _dio_review_receipt,
+                "mandos_judgment": (_dio_review_receipt["mandos_judgment"] if _dio_review_receipt else None),
+                "article_conformity": (_dio_review_receipt["article_conformity"] if _dio_review_receipt else None),
                 "response_source": response_source,
                 "response_source_detail": response_source_detail,
                 "model_response_raw": model_response_raw,
                 "model_response_after_thinking": model_response_after_thinking,
                 "thinking_map": thinking_map,
-                "source": "ollama",
+                "source": "reasoned_integrity_lane" if _reasoned_review else "ollama",
+                "reasoned_provider": "ollama" if _reasoned_review else None,
+                "reasoned_provider_status": "ok" if _reasoned_review else None,
+                "reasoned_model": result.get("model") if _reasoned_review else None,
                 "model": result.get("model"),
                 "eval_count": result.get("eval_count", 0),
                 "encounter_id": encounter_id,
@@ -5170,6 +5310,16 @@ class PresenceHandler(SimpleHTTPRequestHandler):
             except Exception as e:
                 log(f"Warning: Eärendil Light Bridge broadcast failed: {e}")
         else:
+            if _reasoned_review:
+                self._json_response({
+                    "source": "reasoned_integrity_lane",
+                    "reasoned_provider": "ollama",
+                    "reasoned_provider_status": "error",
+                    "reason": result.get("error", "inference_failed"),
+                    "encounter_id": encounter_id,
+                }, 503)
+                return
+
             # Fallback to constitutional responses
             log(f"⚠️ Ollama logic failed ({result.get('error', 'unknown')}). Falling back to constitutional resonance.")
             response_text = fallback_response(text)

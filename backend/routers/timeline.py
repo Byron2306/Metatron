@@ -219,6 +219,101 @@ async def get_artifact_custody_report(
         "report_markdown": report,
     }
 
+
+@router.get("/super-timeline")
+async def get_super_timeline(
+    host_id: Optional[str] = None,
+    source_short: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    tag: Optional[str] = None,
+    start_utc: Optional[str] = None,
+    end_utc: Optional[str] = None,
+    cursor: Optional[str] = None,
+    limit: int = 100,
+    current_user: dict = Depends(get_current_user),
+):
+    """Unified cursor-paginated Plaso-normalized UTC super-timeline across observations, SOAR, and ARDA audit."""
+    from backend.services.super_timeline import super_timeline_service
+    from .dependencies import get_db
+    return await super_timeline_service.query_super_timeline(
+        get_db(),
+        host_id=host_id,
+        source_short=source_short,
+        trace_id=trace_id,
+        tag=tag,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        cursor=cursor,
+        limit=min(max(1, limit), 500),
+    )
+
+
+@router.post("/views")
+async def save_timeline_view(
+    payload: dict,
+    current_user: dict = Depends(get_current_user),
+):
+    """Save a reusable Timesketch-style super-timeline query view."""
+    from backend.services.super_timeline import super_timeline_service
+    from .dependencies import get_db
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="View name is required")
+    return await super_timeline_service.save_view(
+        get_db(),
+        name=name,
+        query_filters=dict(payload.get("query_filters") or {}),
+        created_by=str(current_user.get("email") or "analyst"),
+    )
+
+
+@router.get("/views")
+async def list_timeline_views(
+    limit: int = 50,
+    current_user: dict = Depends(get_current_user),
+):
+    from backend.services.super_timeline import super_timeline_service
+    from .dependencies import get_db
+    return {"views": await super_timeline_service.list_views(get_db(), limit=limit)}
+
+
+@router.post("/stories")
+async def create_forensic_storyboard(
+    payload: dict,
+    current_user: dict = Depends(get_current_user),
+):
+    """Create an exportable Markdown forensic storyboard anchored to super-timeline event IDs."""
+    from backend.services.super_timeline import SuperTimelineEvent, super_timeline_service
+    from .dependencies import get_db
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Storyboard title is required")
+    raw_events = payload.get("events") or []
+    events = [SuperTimelineEvent(**e) for e in raw_events if isinstance(e, dict)]
+    return await super_timeline_service.create_storyboard(
+        get_db(),
+        title=title,
+        summary=str(payload.get("summary") or ""),
+        events=events,
+        created_by=str(current_user.get("email") or "analyst"),
+        trace_id=str(payload.get("trace_id") or ""),
+    )
+
+
+@router.post("/analyze")
+async def run_timeline_analyzers(
+    payload: dict,
+    current_user: dict = Depends(get_current_user),
+):
+    """Run automated sequence analyzers (e.g. exec -> outbound beacon -> persistence) over timeline events."""
+    from backend.services.super_timeline import SuperTimelineEvent, super_timeline_service
+    raw_events = payload.get("events") or []
+    window_seconds = int(payload.get("window_seconds") or 300)
+    events = [SuperTimelineEvent(**e) for e in raw_events if isinstance(e, dict)]
+    findings = super_timeline_service.run_sequence_analyzers(events, window_seconds=window_seconds)
+    return {"findings": findings, "count": len(findings)}
+
+
 @router.get("/{threat_id}")
 async def get_threat_timeline(threat_id: str, current_user: dict = Depends(get_current_user)):
     """Get complete timeline for a threat"""

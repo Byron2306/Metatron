@@ -5,7 +5,7 @@
 #   - sudo          (T1547.006 insmod path, privilege-escalation atomics)
 #   - openssh-client (T1048 SSH exfiltration atomics)
 #
-# Build:
+# Build the backend image first with `docker compose build backend`, then:
 #   docker build -f deployment/Dockerfile.sandbox-tools \
 #     -t seraph-sandbox-tools:latest .
 #
@@ -14,7 +14,7 @@
 #   --network none  --cap-drop ALL  --security-opt no-new-privileges:false
 # so the additional tools cannot be abused beyond the atomic test scope.
 
-FROM metatron-triune-outbound-gate-backend:latest
+FROM seraph-backend:latest
 
 RUN export DEBIAN_FRONTEND=noninteractive && apt-get update && \
     apt-get install -y --no-install-recommends \

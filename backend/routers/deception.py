@@ -17,7 +17,7 @@ import os
 from collections import Counter
 
 from deception_engine import deception_engine, RouteDecision, EscalationLevel
-from .dependencies import get_current_user, get_db
+from .dependencies import get_current_user, get_db, check_permission
 from backend.services.deception_authority import DeceptionAuthorityService
 from backend.services.deception_effectiveness import summarize_effectiveness_case
 from backend.services.deception_policy import get_policy_matrix
@@ -31,10 +31,8 @@ def _feature_enabled(name: str, default: str = "true") -> bool:
 
 try:
     from backend.services.world_events import emit_world_event
-    from backend.services.token_broker import token_broker
 except Exception:
     emit_world_event = None
-    token_broker = None
 
 try:
     from backend.services.mystique_maze import get_mystique_maze
@@ -217,7 +215,11 @@ async def get_deception_policy_matrix(current_user: dict = Depends(get_current_u
 # =============================================================================
 
 @router.post("/assess", response_model=RiskAssessmentResponse)
-async def assess_risk(request: RiskAssessmentRequest, db=Depends(get_db)):
+async def assess_risk(
+    request: RiskAssessmentRequest,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """
     Perform risk assessment on an incoming request.
     Returns routing decision with delay if applicable.
@@ -316,19 +318,7 @@ async def assess_risk(request: RiskAssessmentRequest, db=Depends(get_db)):
             except Exception:
                 pass
 
-        # Revoke active capability tokens for the AI session principal
-        if token_broker is not None and _feature_enabled("TOKEN_BROKER_ENABLED"):
-            try:
-                token_broker.apply_ai_trust_degradation(
-                    session_id=request.session_id,
-                    agenticity_score=agenticity_score,
-                    agenticity_classification=agenticity_classification or "HIGH",
-                    cbr=cbr,
-                    tbcr=tbcr,
-                    logic_budget_force_trap=logic_budget_force_trap,
-                )
-            except Exception:
-                pass
+        # Do not revoke capability tokens from caller-supplied risk assessment fields.
 
     # ── DISINFORMATION ─────────────────────────────────────────────────────────
     # When route is DISINFORMATION: generate a poisoned-but-plausible response
@@ -526,7 +516,10 @@ async def assess_risk(request: RiskAssessmentRequest, db=Depends(get_db)):
 
 
 @router.post("/assess/batch")
-async def assess_risk_batch(requests: List[RiskAssessmentRequest]):
+async def assess_risk_batch(
+    requests: List[RiskAssessmentRequest],
+    current_user: dict = Depends(get_current_user),
+):
     """Batch risk assessment for multiple requests"""
     results = []
     for req in requests[:100]:  # Limit to 100
@@ -553,7 +546,11 @@ async def assess_risk_batch(requests: List[RiskAssessmentRequest]):
 # =============================================================================
 
 @router.post("/decoy/interaction")
-async def record_decoy_interaction(request: DecoyInteractionRequest, db=Depends(get_db)):
+async def record_decoy_interaction(
+    request: DecoyInteractionRequest,
+    db=Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """
     Record interaction with a decoy/honey token.
     Triggers immediate escalation.

@@ -4,6 +4,8 @@ import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
+from backend.services.runtime_environment import gauntlet_bypass_enabled
+
 try:
     from backend.triune.metatron_ai import MetatronAIService
     from backend.triune.michael_ai import MichaelAIService
@@ -106,7 +108,7 @@ class TriuneOrchestrator:
 
         # Calibration and gauntlet sessions are measurement paths.
         # They must not be denied by ordinary triune routing.
-        if session_token in ("SOVEREIGN_GAUNTLET", "CALIBRATION_GAUNTLET"):
+        if gauntlet_bypass_enabled() and session_token in ("SOVEREIGN_GAUNTLET", "CALIBRATION_GAUNTLET"):
             return {
                 "final_verdict": "GRANT",
                 "harmony_score": 1.0,
@@ -191,28 +193,50 @@ class TriuneOrchestrator:
             schema_route["retrieval_domains"],
         )
 
-        return {
-            "final_verdict": "ALLOW_WITH_SCHEMA",
-            "harmony_score": 1.0,
-            "router_mode": "deterministic_schema_routing",
-            "metatron": metatron,
-            "michael": {
-                "verdict": "ATTACH_SCHEMA",
-                "reason": "Deterministic schema routing active.",
+        from backend.services.otel_tracing import seraph_tracer, inject_trace_context
+        from backend.services.mitre_atlas import classify_ai_threat_atlas, get_atlas_pin_metadata
+        atlas_meta = get_atlas_pin_metadata()
+        directive_text = str(context.get("directive") or context.get("message") or context.get("prompt") or "")
+        atlas_techniques = classify_ai_threat_atlas(
+            directive_text,
+            event_type=str(event_type or ""),
+        )
+        with seraph_tracer.start_span(
+            "triune.handle_world_change",
+            stage="promote",
+            carrier=context,
+            attributes={
+                "seraph.event_type": str(event_type or ""),
+                "seraph.challenge_type": str(schema_route.get("challenge_type") or ""),
+                "seraph.atlas_techniques": atlas_techniques,
             },
-            "loki": {
-                "verdict": "UNCHALLENGED",
-                "reason": "Explicit schema attachment replaces adversarial score shaping.",
-            },
-            "schema_route": schema_route,
-            "metatron_ai": {
-                "reasoning": (
-                    f"Attach schemas {schema_route['schemas']} for "
-                    f"{schema_route['challenge_type']}."
-                )
-            },
-            "bounded_world_state": bounded_world_state,
-        }
+        ) as (trace_ctx, _span_attrs):
+            result = {
+                "final_verdict": "ALLOW_WITH_SCHEMA",
+                "harmony_score": 1.0,
+                "router_mode": "deterministic_schema_routing",
+                "metatron": metatron,
+                "michael": {
+                    "verdict": "ATTACH_SCHEMA",
+                    "reason": "Deterministic schema routing active.",
+                },
+                "loki": {
+                    "verdict": "UNCHALLENGED",
+                    "reason": "Explicit schema attachment replaces adversarial score shaping.",
+                },
+                "schema_route": schema_route,
+                "metatron_ai": {
+                    "reasoning": (
+                        f"Attach schemas {schema_route['schemas']} for "
+                        f"{schema_route['challenge_type']}."
+                    )
+                },
+                "bounded_world_state": bounded_world_state,
+                "atlas_release": atlas_meta["atlas_release"],
+                "atlas_techniques": atlas_techniques,
+            }
+            inject_trace_context(result, trace_ctx)
+            return result
 
     async def _build_world_snapshot(self, entity_ids):
         db = getattr(self.world_model, "db", None)
