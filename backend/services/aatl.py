@@ -806,6 +806,26 @@ class AutonomousAgentThreatLayer:
         }
 
 
+    def evaluate_agent_rails(
+        self,
+        *,
+        prompt_text: str = "",
+        requested_tool: Optional[str] = None,
+        tool_args: Optional[Dict[str, Any]] = None,
+        intents: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Phase 4 (NeMo Guardrails -> AATL): Run deterministic pre-tool & injection rails."""
+        from backend.services.ai_guardrails import NeMoGuardrailsEngine
+
+        engine = NeMoGuardrailsEngine()
+        return engine.check_input_and_tool_rails(
+            prompt_text=prompt_text,
+            requested_tool=requested_tool,
+            tool_args=tool_args,
+            intents=intents,
+        ).to_dict()
+
+
 # Global instance
 _aatl_engine: AutonomousAgentThreatLayer = None
 

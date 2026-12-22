@@ -59,6 +59,7 @@ class CanonicalObservation:
     promotion_state: str = "pending"
     trace_id: str | None = None
     traceparent: str | None = None
+    storyline_id: str | None = None
 
     def to_document(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,7 +72,8 @@ def build_observation(*, witness: str, source_kind: str, source_event_type: str,
                       native_severity: Any = None, native_confidence: Any = None,
                       provenance: Any = None,
                       trace_id: str | None = None,
-                      traceparent: str | None = None) -> CanonicalObservation:
+                      traceparent: str | None = None,
+                      storyline_id: str | None = None) -> CanonicalObservation:
     for name, value in (("witness", witness), ("source_event_type", source_event_type),
                         ("source_event_id", source_event_id)):
         if not isinstance(value, str) or not value.strip():
@@ -90,6 +92,7 @@ def build_observation(*, witness: str, source_kind: str, source_event_type: str,
         payload=json.loads(canonical_json(payload)),
         trace_id=trace_id or _active_trace_id(),
         traceparent=traceparent or _active_traceparent(),
+        storyline_id=storyline_id,
     )
 
 

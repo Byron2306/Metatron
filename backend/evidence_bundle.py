@@ -3155,3 +3155,24 @@ class EvidenceBundleManager:
 
 # Module-level singleton
 evidence_bundle_manager = EvidenceBundleManager()
+
+def generate_signed_ai_factsheet(
+    *,
+    model_id: str,
+    runtime_id: str = "seraph-triune-v1",
+    release_version: str = "phase4",
+    verification_receipt: Optional[Dict[str, Any]] = None,
+    private_key: Any = None,
+    keyid: str = "seraph-factsheet-ed25519",
+) -> Dict[str, Any]:
+    """Phase 4 (NIST AI RMF + IBM AI FactSheets): Emit a DSSE-signed SERAPH Decision FactSheet."""
+    from backend.services.ai_rmf_factsheet import generate_seraph_decision_factsheet
+
+    return generate_seraph_decision_factsheet(
+        model_id=model_id,
+        runtime_id=runtime_id,
+        release_version=release_version,
+        verification_receipt=verification_receipt,
+        private_key=private_key,
+        keyid=keyid,
+    )

@@ -836,5 +836,20 @@ class ThreatIntelManager:
         return sorted(matches, key=lambda x: x.get("matched_at", ""), reverse=True)[:limit]
 
 
+    def retro_hunt_observations(
+        self,
+        indicator: ThreatIndicator,
+        observations: List[Any],
+        *,
+        min_effective_score: float = 0.5,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Phase 4 (Google SecOps Retro-Hunt): Sweep stored CanonicalObservations for a new IOC."""
+        from backend.services.rba_storyline import RetroHuntEngine
+
+        engine = RetroHuntEngine(min_effective_score=min_effective_score)
+        return engine.sweep_observations(indicator, observations, now=now).to_dict()
+
+
 # Global instance
 threat_intel = ThreatIntelManager()
