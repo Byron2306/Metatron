@@ -772,3 +772,25 @@ class TriuneOrchestrator:
             "requires_thinking_map": challenge_type not in (ChallengeType.COMFORTABLE, ChallengeType.CASUAL_CONTINUATION) or (memory_pressure or {}).get("active", False),
             "requires_ipsative_reflection": (memory_pressure or {}).get("active", False),
         }
+
+    def evaluate_triune_guardrails(
+        self,
+        raw_decision: Any,
+        *,
+        prompt_text: str = "",
+    ) -> Dict[str, Any]:
+        """Phase 4 (NeMo + Guardrails AI): Validate Triune AI decision before PolicyEngine."""
+        from backend.services.ai_guardrails import validate_ai_decision
+
+        return validate_ai_decision(raw_decision, prompt_text=prompt_text).to_dict()
+
+
+def evaluate_triune_guardrails(
+    raw_decision: Any,
+    *,
+    prompt_text: str = "",
+) -> Dict[str, Any]:
+    """Module-level Phase 4 NeMo/Guardrails AI validation seam for Triune decisions."""
+    from backend.services.ai_guardrails import validate_ai_decision
+
+    return validate_ai_decision(raw_decision, prompt_text=prompt_text).to_dict()

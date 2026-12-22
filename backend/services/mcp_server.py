@@ -2760,3 +2760,50 @@ def filter_world_entities_for_mcp(
         else:
             denied.append({"id": ent_id, "reason": decision.reason})
     return {"allowed": allowed, "denied": denied, "destination_scope": destination_scope}
+
+def scrub_mcp_payload(
+    payload: Any,
+    *,
+    destination_scope: str = "mcp_external",
+    block_on_critical_secret: bool = True,
+    known_secrets: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    """Phase 4 (Presidio -> MCP): Scrub PII & secrets on outbound MCP payloads."""
+    from backend.services.presidio_scrubber import PresidioScrubConfig, scrub_outbound_payload
+
+    res = scrub_outbound_payload(
+        payload,
+        destination_scope=destination_scope,
+        config=PresidioScrubConfig(block_on_critical_secret=block_on_critical_secret),
+        known_secrets=known_secrets,
+    )
+    return {
+        "scrubbed_payload": res.scrubbed_payload,
+        "redaction_count": res.redaction_count,
+        "blocked": res.blocked,
+        "block_reason": res.block_reason,
+        "receipt": res.receipt,
+    }
+
+
+def export_taxii_collection_objects(
+    entities: List[Any],
+    *,
+    destination_scope: str = "community",
+    action_class: str = "passive_read",
+    limit: int = 50,
+    next_cursor: Optional[str] = None,
+    types: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Phase 4 (TAXII 2.1 -> MCP): Read-only TLP/PAP-gated TAXII 2.1 collection export."""
+    from backend.services.taxii_collection import ReadOnlyTaxiiCollectionService
+
+    svc = ReadOnlyTaxiiCollectionService()
+    return svc.export_objects(
+        entities,
+        destination_scope=destination_scope,
+        action_class=action_class,
+        limit=limit,
+        next_cursor=next_cursor,
+        types=types,
+    )

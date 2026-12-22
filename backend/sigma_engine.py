@@ -1068,3 +1068,16 @@ class SigmaEngine:
 
 
 sigma_engine = SigmaEngine()
+
+def get_car_telemetry_requirements(technique_ids: list[str] | None = None) -> dict[str, Any]:
+    """Phase 4 (MITRE CAR -> Sigma): Return required sensor telemetry fields for ATT&CK techniques."""
+    from backend.services.rba_storyline import CAR_TELEMETRY_REQUIREMENTS
+
+    if not technique_ids:
+        return dict(CAR_TELEMETRY_REQUIREMENTS)
+    out: dict[str, Any] = {}
+    for tid in technique_ids:
+        base = str(tid or "").strip().upper().split(".")[0]
+        if base in CAR_TELEMETRY_REQUIREMENTS:
+            out[base] = CAR_TELEMETRY_REQUIREMENTS[base]
+    return out

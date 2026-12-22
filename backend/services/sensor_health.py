@@ -241,3 +241,25 @@ def read_zeek_log_safe(
             if len(rows) > max_rows:
                 rows = rows[-max_rows:]
     return rows
+
+async def assess_car_detection_blindspots(
+    db: Any,
+    *,
+    stale_after_seconds: int = 300,
+    expected_sensors: Optional[List[str]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Phase 4 (MITRE CAR): Report ATT&CK detection blind spots caused by stale or missing sensors."""
+    from backend.services.rba_storyline import evaluate_car_sensor_blindspots
+
+    summary = await get_sensor_health_summary(
+        db,
+        stale_after_seconds=stale_after_seconds,
+        expected_sensors=expected_sensors,
+        now=now,
+    )
+    blindspots = evaluate_car_sensor_blindspots(summary)
+    return {
+        "sensor_health": summary,
+        "car_blindspots": blindspots,
+    }

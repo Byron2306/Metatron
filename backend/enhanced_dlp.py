@@ -711,5 +711,31 @@ class EnhancedDLPEngine:
         }
 
 
+    def scrub_for_outbound(
+        self,
+        payload: Any,
+        *,
+        destination_scope: str = "external_llm",
+        block_on_critical_secret: bool = False,
+        known_secrets: Optional[List[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Phase 4 (Presidio): Anonymize PII & secrets on outbound payloads without logging raw values."""
+        from backend.services.presidio_scrubber import PresidioScrubConfig, scrub_outbound_payload
+
+        res = scrub_outbound_payload(
+            payload,
+            destination_scope=destination_scope,
+            config=PresidioScrubConfig(block_on_critical_secret=block_on_critical_secret),
+            known_secrets=known_secrets,
+        )
+        return {
+            "scrubbed_payload": res.scrubbed_payload,
+            "redaction_count": res.redaction_count,
+            "blocked": res.blocked,
+            "block_reason": res.block_reason,
+            "receipt": res.receipt,
+        }
+
+
 # Global instance
 enhanced_dlp_engine = EnhancedDLPEngine()
