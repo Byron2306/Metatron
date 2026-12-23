@@ -141,8 +141,12 @@ const DeceptionPage = () => {
       setStats({
         active_campaigns: campaignList.length,
         total_events: eventList.length,
-        blocked_ips: eventList.filter(e => e.route === 'trap_sink' || e.escalation_level === 'hard_ban').length,
-        decoys_triggered: eventList.filter(e => e.decoy_triggered).length,
+        // Blocked IPs mirrors the engine blocklist (status.blocklist_size), not trap_sink routed events.
+        blocked_ips: Number(statusData?.blocklist_size ?? 0),
+        decoys_triggered: Math.max(
+          eventList.filter(e => e.decoy_triggered).length,
+          Number(statusData?.decoy_interactions_total ?? 0),
+        ) + Number(decoysData?.total_hits ?? 0),
         avg_risk_score: eventList.length > 0
           ? Math.round(eventList.reduce((sum, e) => sum + (e.score || 0), 0) / eventList.length)
           : 0,

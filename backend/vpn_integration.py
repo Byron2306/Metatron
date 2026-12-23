@@ -470,13 +470,66 @@ PersistentKeepalive = 25
             logger.error(f"Failed to stop WireGuard: {e}")
             return {"status": "error", "error": str(e)}
     
+    def _external_wireguard_peers(self) -> Dict[str, Any]:
+        """Read-only discovery of peers on the externally managed seraph-wireguard server.
+
+        Tries 'wg show <iface> peers' inside the seraph-wireguard container (live peers),
+        then counts [Peer] sections in the published server config copies. Never returns
+        key material.
+        """
+        iface = self.interface or "wg0"
+        try:
+            proc = subprocess.run(
+                ["docker", "exec", "seraph-wireguard", "wg", "show", iface, "peers"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0:
+                peers = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+                return {"peers_count": len(peers), "peers_source": "wg_show_live", "wireguard_running": True}
+        except Exception:
+            pass
+
+        candidates = [
+            VPN_CONFIG_DIR / "server-wg0.conf",
+            WIREGUARD_READABLE_DIR / "server-wg0.conf",
+            Path("/etc/wireguard/wg0.conf"),
+            Path("/config/wg_confs/wg0.conf"),
+        ]
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            if "[Interface]" not in text:
+                continue
+            count = sum(1 for ln in text.splitlines() if ln.strip().lower() == "[peer]")
+            return {"peers_count": count, "peers_source": f"server_config:{candidate.name}", "wireguard_running": None}
+
+        peer_confs = set()
+        try:
+            for d in (WIREGUARD_READABLE_DIR, VPN_CONFIG_DIR):
+                if d.is_dir():
+                    for f in d.glob("peer*.conf"):
+                        peer_confs.add(f.name)
+        except Exception:
+            pass
+        if peer_confs:
+            return {"peers_count": len(peer_confs), "peers_source": "peer_configs", "wireguard_running": None}
+        return {"peers_count": len(self.peers), "peers_source": "backend_registry", "wireguard_running": None}
+
+
     async def get_status(self) -> Dict[str, Any]:
         """Get WireGuard server status"""
         if config.vpn_managed_externally:
+            external = self._external_wireguard_peers()
             return {
                 "status": "managed_externally",
                 "interface": self.interface,
-                "peers_count": len(self.peers),
+                "peers_count": int(external.get("peers_count") or 0),
+                "peers_source": external.get("peers_source"),
+                "wireguard_running": external.get("wireguard_running"),
                 "server_configured": self.server_config is not None,
                 "config_dir": str(VPN_CONFIG_DIR),
                 "readable_config_dir": str(WIREGUARD_READABLE_DIR),

@@ -883,7 +883,14 @@ async def get_events(
             "escalation_level": e.get("escalation_level") or details.get("escalation") or "none",
             "campaign_id": e.get("campaign_id") or details.get("campaign_id"),
             "timestamp": e.get("timestamp") or e.get("created_at") or details.get("timestamp"),
-            "decoy_triggered": bool(e.get("decoy_triggered") or details.get("decoy_triggered") or False),
+            "event_type": e.get("event_type") or details.get("event_type"),
+            "decoy_triggered": bool(
+                e.get("decoy_triggered")
+                or details.get("decoy_triggered")
+                or (e.get("event_type") or details.get("event_type")) in {"decoy_interaction", "decoy_accessed", "decoy_triggered"}
+                or details.get("decoy_id")
+                or False
+            ),
         }
 
     events_raw = deception_engine.get_events(

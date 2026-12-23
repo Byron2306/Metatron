@@ -2,6 +2,8 @@
 Identity Protection API Router (frontend compatibility)
 """
 
+import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +13,11 @@ from pydantic import BaseModel
 from identity_protection import get_identity_protection_engine
 
 from .dependencies import get_db, get_current_user, check_permission
+
+logger = logging.getLogger(__name__)
+
+PRIVILEGED_LOCAL_GROUPS = {"sudo", "wheel", "admin", "adm"}
+PRIVILEGED_APP_ROLES = {"admin", "administrator", "superadmin", "super_admin", "owner"}
 
 # Optional identity and authentication services
 try:
@@ -197,27 +204,75 @@ def _normalize_threat(threat: Dict[str, Any]) -> Dict[str, Any]:
         "raw": threat,
     }
 
+def _read_lines(path: str) -> List[str]:
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                return fh.read().splitlines()
+    except Exception as exc:
+        logger.warning("Identity inventory: cannot read %s: %s", path, exc)
+    return []
+
+
 def _list_local_accounts(limit: int = 5000) -> List[Dict[str, Any]]:
-    """Best-effort local account inventory for environments without AD telemetry."""
+    """Best-effort local account inventory for environments without AD telemetry.
+
+    Reads /etc/passwd and marks privileged accounts: uid 0, or members of
+    sudo/wheel/admin/adm (primary gid or listed in /etc/group).
+    """
     accounts: List[Dict[str, Any]] = []
     try:
-        # Linux-like: /etc/passwd
-        if os.path.exists("/etc/passwd"):
-            with open("/etc/passwd", "r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    parts = line.strip().split(":")
-                    if len(parts) < 7:
-                        continue
-                    username = parts[0]
-                    try:
-                        uid = int(parts[2])
-                    except Exception:
-                        uid = -1
-                    shell = parts[6]
-                    accounts.append({"username": username, "uid": uid, "shell": shell})
-                    if len(accounts) >= limit:
-                        break
-    except Exception:
+        privileged_gids: Dict[int, str] = {}
+        group_members: Dict[str, set] = {}
+        for line in _read_lines("/etc/group"):
+            parts = line.strip().split(":")
+            if len(parts) < 4:
+                continue
+            gname = parts[0]
+            if gname not in PRIVILEGED_LOCAL_GROUPS:
+                continue
+            try:
+                privileged_gids[int(parts[2])] = gname
+            except Exception:
+                pass
+            for member in parts[3].split(","):
+                member = member.strip()
+                if member:
+                    group_members.setdefault(member, set()).add(gname)
+
+        for line in _read_lines("/etc/passwd"):
+            parts = line.strip().split(":")
+            if len(parts) < 7:
+                continue
+            username = parts[0]
+            try:
+                uid = int(parts[2])
+            except Exception:
+                uid = -1
+            try:
+                gid = int(parts[3])
+            except Exception:
+                gid = -1
+            shell = parts[6]
+            reasons: List[str] = []
+            if uid == 0:
+                reasons.append("uid0")
+            if gid in privileged_gids:
+                reasons.append(f"primary_group:{privileged_gids[gid]}")
+            for gname in sorted(group_members.get(username, set())):
+                reasons.append(f"group:{gname}")
+            accounts.append({
+                "username": username,
+                "uid": uid,
+                "gid": gid,
+                "shell": shell,
+                "privileged": bool(reasons),
+                "privileged_reasons": reasons,
+            })
+            if len(accounts) >= limit:
+                break
+    except Exception as exc:
+        logger.warning("Identity inventory: local account enumeration failed: %s", exc, exc_info=True)
         return accounts
     return accounts
 
@@ -225,10 +280,51 @@ def _list_local_accounts(limit: int = 5000) -> List[Dict[str, Any]]:
 def _local_privileged_count(accounts: List[Dict[str, Any]]) -> int:
     count = 0
     for a in accounts:
-        uid = a.get("uid")
-        if uid == 0:
+        if a.get("privileged") is True or a.get("uid") == 0:
             count += 1
     return count
+
+
+def _login_capable(account: Dict[str, Any]) -> bool:
+    shell = str(account.get("shell") or "")
+    return not (shell.endswith("/nologin") or shell.endswith("/false") or shell == "")
+
+
+async def _db_privileged_users(db: Any) -> int:
+    """Application users that are privileged: is_privileged flag or an admin role."""
+    query = {"$or": [
+        {"is_privileged": True},
+        {"role": {"$in": sorted(PRIVILEGED_APP_ROLES)}},
+        {"roles": {"$in": sorted(PRIVILEGED_APP_ROLES)}},
+    ]}
+    try:
+        return int(await db["users"].count_documents(query))
+    except Exception as exc:
+        logger.warning("Identity stats: privileged user count failed: %s", exc)
+        return 0
+
+
+def _ad_health_status(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Truthful AD/IdP health: only report checks when directory telemetry exists."""
+    metrics = (summary or {}).get("metrics") or {}
+    analyzed = int(metrics.get("events_analyzed") or 0)
+    configured = analyzed > 0
+    unknown = "unknown" if configured else "not_configured"
+    return {
+        "configured": configured,
+        "source": "identity_engine_events" if configured else None,
+        "message": (
+            "Derived from ingested AD/Kerberos/LDAP telemetry"
+            if configured
+            else "No external AD/IdP telemetry source configured; directory health checks are unavailable"
+        ),
+        "checks": {
+            "dc_replication": unknown,
+            "sysvol_integrity": unknown,
+            "kerberos_services": unknown,
+            "ldaps_enabled": unknown,
+        },
+    }
 
 
 @router.get("/stats")
@@ -269,7 +365,7 @@ async def get_identity_stats() -> Dict[str, Any]:
         )
         db_blocked = await db["response_history"].count_documents({})
         db_total_users = await db["users"].count_documents({})
-        db_privileged = await db["users"].count_documents({"is_privileged": True})
+        db_privileged = await _db_privileged_users(db)
 
         active_threats_count = active_threats_count or db_active
         kerberos_anomalies_count = kerberos_anomalies_count or db_kerberos
@@ -286,9 +382,15 @@ async def get_identity_stats() -> Dict[str, Any]:
         total_users = len(local_accounts)
         privileged_accounts = privileged_accounts or _local_privileged_count(local_accounts)
 
+    scan_summary = last_scan or {}
     return {
         "total_users": int(total_users or 0),
         "privileged_accounts": int(privileged_accounts or 0),
+        "scan_id": scan_summary.get("scan_id"),
+        "last_scan_at": scan_summary.get("timestamp"),
+        "local_users_enumerated": int(scan_summary.get("total_users") or 0),
+        "local_privileged_accounts": int(scan_summary.get("privileged_accounts") or 0),
+        "ad_health": _ad_health_status(summary),
         "active_threats": active_threats_count,
         "blocked_attacks": blocked_attacks_count,
         "kerberos_anomalies": kerberos_anomalies_count,
@@ -484,6 +586,16 @@ async def run_identity_scan(request: Optional[IdentityScanRequest] = None) -> Di
     scan_id = f"identity-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     ts = datetime.now(timezone.utc).isoformat()
     local_accounts = _list_local_accounts()
+    db = get_db()
+    db_users_total = 0
+    db_users_privileged = 0
+    if db is not None:
+        try:
+            db_users_total = int(await db["users"].count_documents({}))
+            db_users_privileged = await _db_privileged_users(db)
+        except Exception as exc:
+            logger.warning("Identity scan: application user counts failed: %s", exc)
+    local_privileged = _local_privileged_count(local_accounts)
     scan_doc = {
         "scan_id": scan_id,
         "timestamp": ts,
@@ -491,17 +603,23 @@ async def run_identity_scan(request: Optional[IdentityScanRequest] = None) -> Di
         "include_ldap": bool(req.include_ldap),
         "include_ntlm": bool(req.include_ntlm),
         "total_users": len(local_accounts),
-        "privileged_accounts": _local_privileged_count(local_accounts),
+        "privileged_accounts": local_privileged,
+        "local_users_enumerated": len(local_accounts),
+        "local_privileged_accounts": local_privileged,
+        "login_capable_accounts": sum(1 for a in local_accounts if _login_capable(a)),
+        "application_users": db_users_total,
+        "application_privileged_users": db_users_privileged,
         "sample_users": [a.get("username") for a in local_accounts[:50]],
         "engine_active_threats": summary.get("active_threats", 0),
         "engine_metrics": summary.get("metrics", {}),
     }
-    db = get_db()
+    persisted = False
     if db is not None:
         try:
             await db[IDENTITY_SCAN_COLLECTION].insert_one(dict(scan_doc))
-        except Exception:
-            pass
+            persisted = True
+        except Exception as exc:
+            logger.warning("Identity scan: failed to persist scan %s: %s", scan_id, exc)
 
     return {
         "status": "completed",
@@ -510,7 +628,13 @@ async def run_identity_scan(request: Optional[IdentityScanRequest] = None) -> Di
         "active_threats": summary.get("active_threats", 0),
         "threats_last_hour": summary.get("threats_last_hour", 0),
         "local_users_enumerated": len(local_accounts),
-        "local_privileged_accounts": scan_doc["privileged_accounts"],
+        "local_privileged_accounts": local_privileged,
+        "login_capable_accounts": scan_doc["login_capable_accounts"],
+        "application_users": db_users_total,
+        "application_privileged_users": db_users_privileged,
+        "sample_users": scan_doc["sample_users"],
+        "last_scan": ts,
+        "persisted": persisted,
     }
 
 
