@@ -18,12 +18,15 @@ const OsqueryFleetPage = () => {
   const [hosts, setHosts] = useState([]);
   const [queries, setQueries] = useState([]);
   const [results, setResults] = useState([]);
+  const [hostsDemo, setHostsDemo] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [queryText, setQueryText] = useState('SELECT pid, name, cmdline FROM processes LIMIT 25;');
   const [querySearch, setQuerySearch] = useState('');
   const [liveResult, setLiveResult] = useState(null);
   const [running, setRunning] = useState(false);
 
   const headers = useMemo(() => ({ Authorization: `Bearer ${token}` }), [token]);
+  const demoMode = Boolean(status?.demo_mode || hostsDemo);
 
   const loadOverview = async () => {
     try {
@@ -38,9 +41,15 @@ const OsqueryFleetPage = () => {
       setStatus(statusRes.data);
       setStats(statsRes.data);
       setHosts(hostsRes.data.hosts || []);
+      setHostsDemo(Boolean(hostsRes.data.demo_mode || statusRes.data?.demo_mode));
       setQueries(queriesRes.data.queries || []);
       setResults(resultsRes.data.records || []);
+      setLoadError(null);
     } catch (err) {
+      // Live-only: clear stale data instead of leaving previously shown hosts.
+      setHosts([]);
+      setHostsDemo(false);
+      setLoadError('Failed to load live osquery/Fleet data.');
       toast.error('Failed to load osquery/Fleet data');
     }
   };
@@ -90,7 +99,7 @@ const OsqueryFleetPage = () => {
         title="osquery / Fleet Integration"
         tagline="> endpoint telemetry · live queries · technique-targeted SQL"
         accent="green"
-        status="LIVE"
+        status={demoMode ? 'DEMO' : 'LIVE'}
         actions={
           <Button onClick={loadOverview} variant="outline" className="border-emerald-500/50 text-emerald-400 hover:bg-emerald-500/10">
             <RefreshCw className="w-4 h-4 mr-2" />
@@ -102,11 +111,11 @@ const OsqueryFleetPage = () => {
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} className="bg-slate-900/50 border border-slate-800 rounded-lg p-4">
           <p className="text-slate-400 text-sm">Fleet Configured</p>
-          <p className="text-xl font-bold text-white mt-1">{status?.fleet?.configured ? 'Yes' : 'No'}</p>
+          <p className="text-xl font-bold text-white mt-1" data-testid="fleet-configured">{status ? (status.fleet?.configured ? 'Yes' : 'Not Configured') : '—'}</p>
         </motion.div>
         <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.08 }} className="bg-slate-900/50 border border-slate-800 rounded-lg p-4">
           <p className="text-slate-400 text-sm">Fleet Reachable</p>
-          <p className="text-xl font-bold text-white mt-1">{status?.fleet?.reachable ? 'Yes' : 'No'}</p>
+          <p className="text-xl font-bold text-white mt-1" data-testid="fleet-reachable">{status ? (status.fleet?.configured && status.fleet?.reachable ? 'Yes' : (status.fleet?.configured ? 'No' : 'Not Configured')) : '—'}</p>
         </motion.div>
         <motion.div initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.16 }} className="bg-slate-900/50 border border-slate-800 rounded-lg p-4">
           <p className="text-slate-400 text-sm">Result Events</p>
@@ -118,7 +127,28 @@ const OsqueryFleetPage = () => {
         </motion.div>
       </div>
 
-      {status?.fleet?.error && (
+      {demoMode && (
+        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/40 text-amber-200 text-sm flex items-center gap-2" data-testid="osquery-demo-banner">
+          <AlertTriangle className="w-4 h-4" />
+          <span><Badge className="bg-amber-500/20 text-amber-300 mr-2">DEMO MODE</Badge>OSQUERY_DEMO_MODE is enabled: Fleet is not configured, and any hosts shown below are simulated demo data, not live Fleet hosts.</span>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4" />
+          {loadError}
+        </div>
+      )}
+
+      {status && !status.fleet?.configured && !demoMode && (
+        <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-700 text-slate-300 text-sm flex items-center gap-2" data-testid="fleet-not-configured">
+          <AlertTriangle className="w-4 h-4 text-slate-400" />
+          Fleet is not configured (FLEET_API_TOKEN / FLEET_BASE_URL missing). Only real ingested osquery results are shown; no simulated hosts.
+        </div>
+      )}
+
+      {status?.fleet?.error && status?.fleet?.configured && (
         <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm flex items-center gap-2">
           <AlertTriangle className="w-4 h-4" />
           Fleet connection issue: {status.fleet.error}
@@ -205,18 +235,19 @@ const OsqueryFleetPage = () => {
             <CardTitle className="text-white flex items-center gap-2">
               <Server className="w-5 h-5 text-emerald-400" />
               Fleet Hosts
+              {demoMode && <Badge className="bg-amber-500/20 text-amber-300 text-xs">DEMO DATA</Badge>}
             </CardTitle>
           </CardHeader>
           <CardContent>
             <div className="space-y-2 max-h-72 overflow-y-auto">
               {hosts.map((h, idx) => (
                 <div key={`${h.id || h.hostname || idx}`} className="p-3 bg-slate-800/50 rounded-lg border border-slate-700">
-                  <p className="text-white text-sm font-medium">{h.hostname || 'unknown-host'}</p>
+                  <p className="text-white text-sm font-medium">{h.hostname || 'unknown-host'}{(demoMode || h.demo) && <Badge className="ml-2 bg-amber-500/20 text-amber-300 text-[10px]">DEMO</Badge>}</p>
                   <p className="text-slate-400 text-xs mt-1">{h.platform || 'unknown'} {h.os_version ? `• ${h.os_version}` : ''}</p>
                   <p className="text-slate-500 text-xs mt-1">Last seen: {h.last_seen || 'n/a'}</p>
                 </div>
               ))}
-              {hosts.length === 0 && <p className="text-slate-500 text-sm">No Fleet hosts returned.</p>}
+              {hosts.length === 0 && <p className="text-slate-500 text-sm">{status && !status.fleet?.configured ? 'Fleet not configured: no live Fleet hosts (0).' : 'No Fleet hosts returned.'}</p>}
             </div>
           </CardContent>
         </Card>

@@ -44,6 +44,79 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/kernel", tags=["Kernel Sensors"])
 
 
+# High-risk syscalls shown on the Kernel Sensors page, mapped to the kernel
+# sensor event types that record them. Counts come only from live telemetry.
+HIGH_RISK_SYSCALL_EVENT_TYPES: Dict[str, tuple] = {
+    "ptrace": ("mem_ptrace",),
+    "mprotect": ("mem_mprotect",),
+    "execve": ("process_exec",),
+    "init_module": ("mod_load",),
+    "memfd_create": (),
+}
+_SYSCALL_NAME_KEYS = ("syscall", "syscall_name", "syscallName", "name")
+
+
+def _event_field(event: Any, name: str, default: Any = None) -> Any:
+    if isinstance(event, dict):
+        return event.get(name, default)
+    return getattr(event, name, default)
+
+
+def _event_type_value(event: Any) -> str:
+    et = _event_field(event, "event_type", "")
+    return str(getattr(et, "value", et) or "")
+
+
+def aggregate_high_risk_syscalls(manager: Any) -> Dict[str, int]:
+    '''Count high-risk syscalls from live kernel sensor telemetry.
+
+    Prefers the manager's cumulative events_by_type counters (never trimmed),
+    and falls back to scanning the retained event buffer when counters are absent.
+    Syscall tracepoint events (syscall_enter/syscall_exit) are attributed by the
+    syscall name carried in the event payload/comm. Always returns every tracked
+    syscall, with 0 when no matching live events exist.
+    '''
+    counts = {name: 0 for name in HIGH_RISK_SYSCALL_EVENT_TYPES}
+    try:
+        stats = manager.get_stats() or {}
+    except Exception:
+        stats = {}
+    by_type = stats.get("events_by_type") if isinstance(stats, dict) else None
+    by_type = dict(by_type) if isinstance(by_type, dict) else {}
+
+    try:
+        events = list(manager.get_recent_events(count=10000) or [])
+    except Exception:
+        events = []
+
+    buffer_by_type: Dict[str, int] = {}
+    for ev in events:
+        t = _event_type_value(ev)
+        buffer_by_type[t] = buffer_by_type.get(t, 0) + 1
+
+    for name, types in HIGH_RISK_SYSCALL_EVENT_TYPES.items():
+        if by_type:
+            counts[name] += sum(int(by_type.get(t, 0) or 0) for t in types)
+        else:
+            counts[name] += sum(buffer_by_type.get(t, 0) for t in types)
+
+    # Attribute generic syscall tracepoint events by syscall name.
+    for ev in events:
+        if _event_type_value(ev) not in ("syscall_enter", "syscall_exit"):
+            continue
+        data = _event_field(ev, "data", {}) or {}
+        candidates = []
+        if isinstance(data, dict):
+            candidates.extend(str(data.get(k) or "") for k in _SYSCALL_NAME_KEYS)
+        candidates.append(str(_event_field(ev, "comm", "") or ""))
+        for c in candidates:
+            c = c.strip().lower()
+            if c in counts:
+                counts[c] += 1
+                break
+    return counts
+
+
 # =============================================================================
 # PYDANTIC MODELS
 # =============================================================================
@@ -91,6 +164,9 @@ class SensorStatsResponse(BaseModel):
     errors: int
     uptime_seconds: Optional[float] = None
     sensors: Dict[str, SensorStateResponse]
+    # Live per-syscall counts aggregated from captured kernel sensor telemetry.
+    high_risk_syscalls: Dict[str, int] = Field(default_factory=dict)
+    high_risk_syscalls_source: Optional[str] = None
 
 
 class KernelEventResponse(BaseModel):
@@ -385,6 +461,8 @@ async def get_sensor_stats():
         errors=stats["errors"],
         uptime_seconds=uptime,
         sensors=sensors,
+        high_risk_syscalls=aggregate_high_risk_syscalls(manager),
+        high_risk_syscalls_source="kernel_sensor_telemetry",
     )
 
 

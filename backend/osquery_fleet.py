@@ -15,11 +15,10 @@ class OsqueryFleetIntegration:
         self.fleet_base_url = os.environ.get("FLEET_BASE_URL", "").strip().rstrip("/")
         self.fleet_api_token = os.environ.get("FLEET_API_TOKEN", "").strip()
         self.results_log = Path(os.environ.get("OSQUERY_RESULTS_LOG", "/var/log/osquery/osqueryd.results.log"))
+        # Demo mode is explicit opt-in only. Missing Fleet credentials must never
+        # silently switch the dashboard to simulated hosts.
         demo_mode_raw = os.environ.get("OSQUERY_DEMO_MODE")
-        if demo_mode_raw is None:
-            self.demo_mode = not (self.fleet_api_token or self.results_log.exists())
-        else:
-            self.demo_mode = demo_mode_raw.strip().lower() in {"1", "true", "yes", "on"}
+        self.demo_mode = (demo_mode_raw or "").strip().lower() in {"1", "true", "yes", "on"}
         self.generated_catalog_path = Path(
             os.environ.get(
                 "OSQUERY_BUILTIN_QUERY_CATALOG",
@@ -98,6 +97,24 @@ class OsqueryFleetIntegration:
             )
         return queries
 
+    @property
+    def fleet_configured(self) -> bool:
+        return bool(self.fleet_base_url and self.fleet_api_token)
+
+    @property
+    def demo_active(self) -> bool:
+        """Demo data is only served when explicitly opted in and Fleet is not configured."""
+        return bool(self.demo_mode and not self.fleet_configured)
+
+    @property
+    def fleet_configured(self) -> bool:
+        return bool(self.fleet_base_url and self.fleet_api_token)
+
+    @property
+    def demo_active(self) -> bool:
+        """Demo data is only served when explicitly opted in and Fleet is not configured."""
+        return bool(self.demo_mode and not self.fleet_configured)
+
     def _fleet_headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.fleet_api_token:
@@ -106,31 +123,8 @@ class OsqueryFleetIntegration:
 
     def _fleet_get(self, path: str, params: Optional[Dict] = None) -> Tuple[Dict, str]:
         if not self.fleet_base_url or not self.fleet_api_token:
-            # [SIMULATION FALLBACK] Keep dashboard operational when Fleet credentials are absent.
-            if self.demo_mode:
-                logger.info("FLEET_OSQUERY: [DEMO MODE] Providing simulated response for path: %s", path)
-                if "health" in path:
-                    return {"status": "ok", "mode": "demo"}, ""
-                if "hosts" in path:
-                    return {
-                        "hosts": [
-                            {"id": 1, "hostname": "WS-ADMIN-01", "status": "online", "os_version": "Debian 12", "last_seen": datetime.now(timezone.utc).isoformat()},
-                            {"id": 2, "hostname": "SRV-DB-01", "status": "online", "os_version": "Ubuntu 22.04", "last_seen": datetime.now(timezone.utc).isoformat()},
-                            {"id": 3, "hostname": "WS-DEV-05", "status": "offline", "os_version": "Windows 11", "last_seen": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()}
-                        ]
-                    }, ""
-                if "queries" in path:
-                    return {
-                        "queries": [
-                            {
-                                "name": "fleet_demo_suspicious_processes",
-                                "description": "Demo Fleet query",
-                                "query": "SELECT pid, name, cmdline FROM processes LIMIT 25;"
-                            }
-                        ]
-                    }, ""
-                return {}, ""
-            
+            # Never fabricate Fleet responses: simulated data is served only by
+            # list_hosts() when demo mode is explicitly enabled, and is labelled.
             if not self.fleet_base_url:
                 return {}, "Fleet URL not configured. Please set FLEET_BASE_URL in your .env file."
             return {}, "Fleet API token not configured. Please set FLEET_API_TOKEN in your .env file."
@@ -229,17 +223,25 @@ class OsqueryFleetIntegration:
         return list(hosts.values())[:limit]
 
     def get_status(self) -> Dict:
-        fleet_reachable = self.demo_mode
+        fleet_reachable = False
         fleet_error = ""
+        configured = self.fleet_configured
 
-        if self.fleet_base_url and self.fleet_api_token:
+        if configured:
             data, err = self._fleet_get("/api/latest/fleet/health")
-            fleet_reachable = self.demo_mode or (not err and isinstance(data, dict))
+            fleet_reachable = not err and isinstance(data, dict)
             fleet_error = err
+        elif not self.fleet_base_url:
+            fleet_error = "Fleet URL not configured. Please set FLEET_BASE_URL in your .env file."
+        else:
+            fleet_error = "Fleet API token not configured. Please set FLEET_API_TOKEN in your .env file."
 
-        configured = bool(self.fleet_base_url and self.fleet_api_token) or self.demo_mode
+        demo_active = self.demo_active
         return {
             "checked_at": datetime.now(timezone.utc).isoformat(),
+            "demo_mode": demo_active,
+            "demo_mode_requested": bool(self.demo_mode),
+            "data_source": "demo" if demo_active else ("fleet" if configured else "live_unconfigured"),
             "fleet": {
                 "configured": configured,
                 "base_url": self.fleet_base_url or None,
@@ -327,7 +329,35 @@ class OsqueryFleetIntegration:
             "fleet_error": fleet_error,
         }
 
+    def _demo_hosts(self) -> List[Dict]:
+        now = datetime.now(timezone.utc)
+        return [
+            {"id": 1, "hostname": "WS-ADMIN-01", "status": "online", "platform": "debian", "os_version": "Debian 12", "last_seen": now.isoformat(), "demo": True},
+            {"id": 2, "hostname": "SRV-DB-01", "status": "online", "platform": "ubuntu", "os_version": "Ubuntu 22.04", "last_seen": now.isoformat(), "demo": True},
+            {"id": 3, "hostname": "WS-DEV-05", "status": "offline", "platform": "windows", "os_version": "Windows 11", "last_seen": (now - timedelta(hours=2)).isoformat(), "demo": True},
+        ]
+
     def list_hosts(self, limit: int = 50) -> Dict:
+        if self.demo_active:
+            hosts = self._demo_hosts()[:limit]
+            return {
+                "count": len(hosts),
+                "hosts": hosts,
+                "fleet_error": "",
+                "demo_mode": True,
+                "data_source": "demo",
+            }
+        if not self.fleet_configured:
+            # Live-only: hosts observed in real ingested osquery results, else none.
+            live_hosts = self._hosts_from_results_log(limit=limit)
+            _, err = self._fleet_get("/api/latest/fleet/hosts")
+            return {
+                "count": len(live_hosts),
+                "hosts": live_hosts,
+                "fleet_error": err,
+                "demo_mode": False,
+                "data_source": "osquery_results_log" if live_hosts else "none",
+            }
         data, err = self._fleet_get("/api/latest/fleet/hosts", params={"per_page": min(max(limit, 1), 100)})
         if err:
             fallback_hosts = self._hosts_from_results_log(limit=limit)
@@ -335,6 +365,8 @@ class OsqueryFleetIntegration:
                 "count": len(fallback_hosts),
                 "hosts": fallback_hosts,
                 "fleet_error": err,
+                "demo_mode": False,
+                "data_source": "osquery_results_log" if fallback_hosts else "none",
             }
 
         rows = data.get("hosts") or data.get("results") or []
@@ -355,6 +387,8 @@ class OsqueryFleetIntegration:
             "count": len(hosts),
             "hosts": hosts,
             "fleet_error": "",
+            "demo_mode": False,
+            "data_source": "fleet",
         }
 
     def run_live_query(self, sql: str, selected: Optional[Dict] = None) -> Dict:
