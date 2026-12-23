@@ -35,6 +35,36 @@ const API = !envBackendUrl || envBackendUrl === 'undefined' || envBackendUrl ===
   ? '/api'
   : `${envBackendUrl.replace(/\/+$/, '')}/api`;
 
+// Live-only placeholder for the Active Decoys panel (no demo numbers).
+const EMPTY_DECOYS = [
+  { key: 'honey_credentials', type: 'Honey Credentials', count: 0, triggered: 0 },
+  { key: 'fake_endpoints', type: 'Fake Endpoints', count: 0, triggered: 0 },
+  { key: 'canary_files', type: 'Canary Files', count: 0, triggered: 0 },
+  { key: 'dns_sinkholes', type: 'DNS Sinkholes', count: 0, triggered: 0 },
+];
+
+const EMPTY_STATS = {
+  active_campaigns: 0,
+  total_events: 0,
+  blocked_ips: 0,
+  decoys_triggered: 0,
+  avg_risk_score: 0,
+  disinformation_sessions: 0,
+  harmonic_reviews: 0,
+};
+
+const normalizeDecoys = (rows) => {
+  if (!Array.isArray(rows)) return EMPTY_DECOYS;
+  return EMPTY_DECOYS.map((base) => {
+    const row = rows.find((r) => r && (r.key === base.key || r.type === base.type)) || {};
+    return {
+      ...base,
+      count: Number.isFinite(Number(row.count)) ? Number(row.count) : 0,
+      triggered: Number.isFinite(Number(row.triggered)) ? Number(row.triggered) : 0,
+    };
+  });
+};
+
 const DeceptionPage = () => {
   const { getAuthHeaders } = useAuth();
   const [loading, setLoading] = useState(true);
@@ -45,30 +75,27 @@ const DeceptionPage = () => {
   const [selectedCampaign, setSelectedCampaign] = useState(null);
   const [platformSummary, setPlatformSummary] = useState(null);
   const [worldState, setWorldState] = useState(null);
-  const [stats, setStats] = useState({
-    active_campaigns: 0,
-    total_events: 0,
-    blocked_ips: 0,
-    decoys_triggered: 0,
-    avg_risk_score: 0,
-    disinformation_sessions: 0,
-    harmonic_reviews: 0
-  });
+  const [decoys, setDecoys] = useState(EMPTY_DECOYS);
+  const [decoysAvailable, setDecoysAvailable] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [stats, setStats] = useState(EMPTY_STATS);
   const [viewMode, setViewMode] = useState('overview'); // overview, campaigns, events
   const [eventFilter, setEventFilter] = useState(null);
 
-  // Fetch deception status and data
+  // Fetch live deception status and data. Never substitutes demo data:
+  // failed/empty responses render truthful empty/zero states.
   const fetchDeceptionData = useCallback(async () => {
     try {
       setLoading(true);
       const headers = getAuthHeaders();
-      const [statusRes, capabilitiesRes, campaignsRes, eventsRes, advancedRes, worldRes] = await Promise.allSettled([
+      const [statusRes, capabilitiesRes, campaignsRes, eventsRes, advancedRes, worldRes, decoysRes] = await Promise.allSettled([
         axios.get(`${API}/v1/deception/status`, { headers }),
         axios.get(`${API}/v1/deception/capabilities`, { headers }),
         axios.get(`${API}/v1/deception/campaigns?min_events=1&limit=50`, { headers }),
         axios.get(`${API}/v1/deception/events?limit=100`, { headers }),
         axios.get(`${API}/advanced/dashboard`, { headers }),
-        axios.get(`${API}/metatron/state?lite=true`, { headers })
+        axios.get(`${API}/metatron/state?lite=true`, { headers }),
+        axios.get(`${API}/v1/deception/decoys`, { headers })
       ]);
 
       const valueOf = (result, fallback = {}) => (
@@ -80,12 +107,19 @@ const DeceptionPage = () => {
       const eventsData = valueOf(eventsRes, {});
       const dashboard = valueOf(advancedRes, {});
       const world = valueOf(worldRes, {});
+      const decoysData = valueOf(decoysRes, null);
 
-      if (!statusData && !capabilitiesData.capabilities && !campaignsData.campaigns && !eventsData.events) {
-        loadDemoData();
-        return;
+      const failed = [statusRes, capabilitiesRes, campaignsRes, eventsRes].filter((r) => r.status !== 'fulfilled').length;
+      setLoadError(failed > 0 ? `${failed} deception data request(s) failed; showing only live data that loaded.` : null);
+
+      if (decoysData && Array.isArray(decoysData.decoys)) {
+        setDecoys(normalizeDecoys(decoysData.decoys));
+        setDecoysAvailable(true);
+      } else {
+        setDecoys(EMPTY_DECOYS);
+        setDecoysAvailable(false);
       }
-      
+
       setStatus(statusData || {
         engine: 'Seraph Deception Engine',
         status: 'unknown',
@@ -97,129 +131,33 @@ const DeceptionPage = () => {
       setCapabilities(capabilitiesData.capabilities || []);
       setCampaigns(campaignsData.campaigns || []);
       setEvents(eventsData.events || []);
-      setPlatformSummary(dashboard || null);
-      setWorldState(world || null);
-      
-      // Calculate stats
+      setPlatformSummary(dashboard && Object.keys(dashboard).length ? dashboard : null);
+      setWorldState(world && Object.keys(world).length ? world : null);
+
+      // Calculate stats from live responses only
       const campaignList = campaignsData.campaigns || [];
       const eventList = eventsData.events || [];
-      
+
       setStats({
         active_campaigns: campaignList.length,
         total_events: eventList.length,
         blocked_ips: eventList.filter(e => e.route === 'trap_sink' || e.escalation_level === 'hard_ban').length,
         decoys_triggered: eventList.filter(e => e.decoy_triggered).length,
-        avg_risk_score: eventList.length > 0 
+        avg_risk_score: eventList.length > 0
           ? Math.round(eventList.reduce((sum, e) => sum + (e.score || 0), 0) / eventList.length)
           : 0,
         disinformation_sessions: Number(dashboard?.deception?.disinformation_sessions || eventList.filter(e => e.route === 'disinformation').length),
         harmonic_reviews: Number(dashboard?.governance?.harmonic_review_required || 0)
       });
-      
     } catch (error) {
       console.error('Failed to fetch deception data:', error);
-      loadDemoData();
+      setLoadError('Failed to load live deception data.');
+      setDecoys(EMPTY_DECOYS);
+      setDecoysAvailable(false);
     } finally {
       setLoading(false);
     }
   }, [getAuthHeaders]);
-
-  // Load demo data
-  const loadDemoData = () => {
-    setStatus({
-      engine: 'Seraph Deception Engine',
-      status: 'active',
-      uptime: '14d 6h 32m',
-      pebbles_enabled: true,
-      mystique_enabled: true,
-      stonewall_enabled: true
-    });
-    
-    setCapabilities([
-      {
-        name: 'Pebbles',
-        description: 'Campaign-based attack correlation via behavioral fingerprints',
-        features: ['fingerprint_tracking', 'campaign_correlation', 'cross_session_linking'],
-        status: 'active'
-      },
-      {
-        name: 'Mystique',
-        description: 'Self-adapting deception parameters based on attacker behavior',
-        features: ['adaptive_friction', 'adaptive_tarpit', 'dynamic_thresholds'],
-        status: 'active'
-      },
-      {
-        name: 'Stonewall',
-        description: 'Progressive escalation for persistent attackers',
-        features: ['soft_ban', 'hard_ban', 'automatic_blocklisting'],
-        status: 'active'
-      }
-    ]);
-    
-    setCampaigns([
-      {
-        id: 'campaign-001',
-        name: 'APT-Recon-2026-A',
-        first_seen: '2026-03-01T08:15:00Z',
-        last_seen: '2026-03-06T14:32:00Z',
-        event_count: 47,
-        unique_ips: 8,
-        fingerprint_id: 'fp-8a3b2c1d',
-        escalation_level: 'hard_ban',
-        routes: ['friction', 'trap_sink', 'honeypot']
-      },
-      {
-        id: 'campaign-002',
-        name: 'Scanner-Bot-Fleet',
-        first_seen: '2026-03-04T12:00:00Z',
-        last_seen: '2026-03-06T13:45:00Z',
-        event_count: 234,
-        unique_ips: 42,
-        fingerprint_id: 'fp-9d8e7f6g',
-        escalation_level: 'soft_ban',
-        routes: ['friction', 'disinformation']
-      },
-      {
-        id: 'campaign-003',
-        name: 'Credential-Spray',
-        first_seen: '2026-03-05T22:30:00Z',
-        last_seen: '2026-03-06T02:15:00Z',
-        event_count: 89,
-        unique_ips: 15,
-        fingerprint_id: 'fp-1a2b3c4d',
-        escalation_level: 'hard_ban',
-        routes: ['trap_sink']
-      }
-    ]);
-    
-    setEvents([
-      { id: 1, ip: '45.33.32.156', path: '/api/login', score: 85, route: 'trap_sink', escalation_level: 'hard_ban', campaign_id: 'campaign-001', timestamp: '2026-03-06T14:32:00Z', decoy_triggered: true },
-      { id: 2, ip: '192.168.1.100', path: '/admin', score: 65, route: 'friction', escalation_level: 'soft_ban', campaign_id: 'campaign-002', timestamp: '2026-03-06T14:28:00Z', decoy_triggered: false },
-      { id: 3, ip: '10.0.0.55', path: '/api/users', score: 45, route: 'pass_through', escalation_level: 'none', campaign_id: null, timestamp: '2026-03-06T14:25:00Z', decoy_triggered: false },
-      { id: 4, ip: '203.0.113.50', path: '/.env', score: 92, route: 'honeypot', escalation_level: 'hard_ban', campaign_id: 'campaign-003', timestamp: '2026-03-06T14:20:00Z', decoy_triggered: true },
-      { id: 5, ip: '198.51.100.23', path: '/wp-admin', score: 78, route: 'disinformation', escalation_level: 'soft_ban', campaign_id: 'campaign-002', timestamp: '2026-03-06T14:15:00Z', decoy_triggered: false }
-    ]);
-    
-    setStats({
-      active_campaigns: 3,
-      total_events: 370,
-      blocked_ips: 65,
-      decoys_triggered: 23,
-      avg_risk_score: 72,
-      disinformation_sessions: 18,
-      harmonic_reviews: 4
-    });
-    setPlatformSummary({
-      deception: { trap_hits: 65, disinformation_sessions: 18, route_mix: { trap_sink: 65, disinformation: 18, friction: 24 } },
-      governance: { harmonic_review_required: 4, notation_narrowed: 3, world_state_mismatches: 1 },
-      world: { risk_level: 'elevated', trust: { identity: 'guarded', telemetry: 'verified' }, triune_analyses: 8, world_state_hash: 'demo-world-hash' },
-      vns: { beacon_detections: 2, suspicious_flows: 11 },
-    });
-    setWorldState({
-      hypotheses: [{ candidate: 'coordinated recon campaign', score: 0.84 }],
-      actions: [{ action: 'contain_session', entity_id: 'campaign-001', reason: 'high_risk_deception_pressure' }],
-    });
-  };
 
   // Get route badge
   const getRouteBadge = (route) => {
@@ -326,6 +264,13 @@ const DeceptionPage = () => {
           </>
         }
       />
+
+      {loadError && (
+        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm flex items-center gap-2" data-testid="deception-load-error">
+          <AlertTriangle className="h-4 w-4" />
+          {loadError}
+        </div>
+      )}
 
       {/* Engine Status */}
       {status && (
@@ -862,13 +807,11 @@ const DeceptionPage = () => {
           {/* Decoy Types */}
           <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-4">
             <h3 className="font-semibold mb-3">Active Decoys</h3>
+            {!decoysAvailable && !loading && (
+              <p className="text-xs text-gray-500 mb-2" data-testid="decoys-unavailable">Live decoy inventory unavailable; showing 0.</p>
+            )}
             <div className="space-y-2">
-              {[
-                { type: 'Honey Credentials', count: 12, triggered: 3 },
-                { type: 'Fake Endpoints', count: 8, triggered: 5 },
-                { type: 'Canary Files', count: 24, triggered: 2 },
-                { type: 'DNS Sinkholes', count: 4, triggered: 8 }
-              ].map(decoy => (
+              {decoys.map(decoy => (
                 <div key={decoy.type} className="flex items-center justify-between p-2 bg-gray-800/30 rounded-lg">
                   <span className="text-sm">{decoy.type}</span>
                   <div className="flex items-center gap-2">

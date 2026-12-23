@@ -635,6 +635,141 @@ async def deploy_decoy(request: DeployDecoyRequest, current_user: dict = Depends
     return payload
 
 
+
+# =============================================================================
+# ACTIVE DECOYS (live inventory for the Deception page 'Active Decoys' panel)
+# =============================================================================
+
+_DECOY_CATEGORIES = (
+    ('honey_credentials', 'Honey Credentials'),
+    ('fake_endpoints', 'Fake Endpoints'),
+    ('canary_files', 'Canary Files'),
+    ('dns_sinkholes', 'DNS Sinkholes'),
+)
+
+_DEPLOYED_DECOY_TYPE_MAP = {
+    'credentials': 'honey_credentials',
+    'credential': 'honey_credentials',
+    'honey_token': 'honey_credentials',
+    'honey_tokens': 'honey_credentials',
+    'honey_credentials': 'honey_credentials',
+    'data': 'honey_credentials',
+    'endpoints': 'fake_endpoints',
+    'endpoint': 'fake_endpoints',
+    'fake_endpoints': 'fake_endpoints',
+    'honeypot': 'fake_endpoints',
+    'files': 'canary_files',
+    'file': 'canary_files',
+    'canary': 'canary_files',
+    'canary_files': 'canary_files',
+    'dns': 'dns_sinkholes',
+    'dns_sinkhole': 'dns_sinkholes',
+    'dns_sinkholes': 'dns_sinkholes',
+    'sinkhole': 'dns_sinkholes',
+}
+
+_HONEY_TOKEN_TYPE_MAP = {
+    'dns_canary': 'dns_sinkholes',
+    'http_canary': 'fake_endpoints',
+}
+
+
+def _empty_decoy_categories() -> Dict[str, Dict[str, Any]]:
+    return {key: {'key': key, 'type': label, 'count': 0, 'triggered': 0} for key, label in _DECOY_CATEGORIES}
+
+
+def _add_decoy(categories: Dict[str, Dict[str, Any]], key: str, count: int = 0, triggered: int = 0) -> None:
+    if key not in categories:
+        return
+    categories[key]['count'] += max(int(count or 0), 0)
+    categories[key]['triggered'] += max(int(triggered or 0), 0)
+
+
+async def collect_active_decoys(db: Any = None) -> Dict[str, Any]:
+    '''Build the live decoy inventory from real backend sources only.
+
+    Sources: decoys deployed through the AI defense engine, honey tokens,
+    ransomware canary files, and configured honeypots. Any source that is
+    unavailable is reported in sources and contributes 0 (never demo data).
+    '''
+    categories = _empty_decoy_categories()
+    sources: Dict[str, str] = {}
+
+    # 1. Decoys deployed via /deception/decoy/deploy (AI defense engine inventory).
+    try:
+        from threat_response import AIDefenseEngine
+        for batch in list((AIDefenseEngine.deployed_decoys or {}).values()):
+            if not isinstance(batch, dict):
+                continue
+            key = _DEPLOYED_DECOY_TYPE_MAP.get(str(batch.get('type') or '').strip().lower())
+            if not key:
+                continue
+            decoys = [d for d in (batch.get('decoys') or []) if isinstance(d, dict)]
+            count = int(batch.get('count') or len(decoys))
+            hits = sum(int(d.get('trigger_count') or (1 if d.get('triggered') else 0)) for d in decoys)
+            _add_decoy(categories, key, count, hits)
+        sources['deployed_decoys'] = 'ok'
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug('Active decoys: deployed decoy inventory unavailable: %s', exc)
+        sources['deployed_decoys'] = 'unavailable'
+
+    # 2. Honey tokens (credentials / canary URLs).
+    try:
+        from honey_tokens import honey_token_manager
+        for token in list((honey_token_manager.tokens or {}).values()):
+            token_type = getattr(token, 'token_type', '')
+            token_type = str(getattr(token_type, 'value', token_type) or '').lower()
+            key = _HONEY_TOKEN_TYPE_MAP.get(token_type, 'honey_credentials')
+            if not getattr(token, 'is_active', True):
+                continue
+            _add_decoy(categories, key, 1, int(getattr(token, 'access_count', 0) or 0))
+        sources['honey_tokens'] = 'ok'
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug('Active decoys: honey tokens unavailable: %s', exc)
+        sources['honey_tokens'] = 'unavailable'
+
+    # 3. Ransomware canary files.
+    try:
+        from ransomware_protection import ransomware_protection
+        canaries = list((ransomware_protection.canary_manager.canaries or {}).values())
+        active = [c for c in canaries if str(getattr(c, 'status', 'active')) != 'disabled']
+        triggered = [c for c in canaries if str(getattr(c, 'status', '')) == 'triggered']
+        _add_decoy(categories, 'canary_files', len(active), len(triggered))
+        sources['canary_files'] = 'ok'
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug('Active decoys: canary files unavailable: %s', exc)
+        sources['canary_files'] = 'unavailable'
+
+    # 4. Honeypots (fake endpoints) stored in the database.
+    if db is not None and hasattr(db, 'honeypots'):
+        try:
+            honeypots = await db.honeypots.find({}, {'_id': 0, 'status': 1, 'interactions': 1}).to_list(1000)
+            active = [h for h in honeypots if str(h.get('status') or 'active').lower() == 'active']
+            hits = sum(int(h.get('interactions') or 0) for h in honeypots)
+            _add_decoy(categories, 'fake_endpoints', len(active), hits)
+            sources['honeypots'] = 'ok'
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug('Active decoys: honeypots unavailable: %s', exc)
+            sources['honeypots'] = 'unavailable'
+    else:
+        sources['honeypots'] = 'unavailable'
+
+    rows = [categories[key] for key, _ in _DECOY_CATEGORIES]
+    return {
+        'decoys': rows,
+        'total_decoys': sum(r['count'] for r in rows),
+        'total_hits': sum(r['triggered'] for r in rows),
+        'sources': sources,
+        'demo': False,
+    }
+
+
+@router.get('/decoys')
+async def get_active_decoys(current_user: dict = Depends(get_current_user)):
+    '''Live Active Decoys breakdown (counts and hits) for the Deception page.'''
+    return await collect_active_decoys(get_db())
+
+
 # =============================================================================
 # CAMPAIGNS
 # =============================================================================
