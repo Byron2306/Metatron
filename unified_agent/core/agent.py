@@ -14577,6 +14577,63 @@ setInterval(refresh, 5000);
 # UNIFIED AGENT
 # =============================================================================
 
+
+# ---------------------------------------------------------------------------
+# Q117B: native signed heartbeat interoperability with the backend verifier
+# (backend/routers/unified_agent.py::_verify_agent_heartbeat_signature).
+#
+# The backend signs:  HMAC-SHA256(agent_token, f"{agent_id}:{timestamp}:{nonce}:" + SHA256(raw_body_bytes))
+# and expects headers x-agent-timestamp (unix seconds), x-agent-nonce
+# ([A-Za-z0-9_-]{16,128}) and x-agent-signature (hex). The signature covers the
+# exact request body bytes, so the sender serializes the JSON body once and
+# transmits those same bytes.
+# ---------------------------------------------------------------------------
+HEARTBEAT_SIGNATURE_HEADERS = ("X-Agent-Timestamp", "X-Agent-Nonce", "X-Agent-Signature")
+
+
+def serialize_heartbeat_body(payload: Dict[str, Any]) -> bytes:
+    """Serialize a heartbeat payload to the exact bytes that will be transmitted and signed."""
+    return json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def compute_heartbeat_signature(agent_id: str, timestamp: str, nonce: str, body: bytes, token: str) -> str:
+    """HMAC-SHA256 heartbeat signature, byte-for-byte identical to the backend verifier."""
+    msg = f"{agent_id}:{timestamp}:{nonce}:".encode("utf-8") + hashlib.sha256(body).digest()
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def build_signed_heartbeat_headers(
+    agent_id: str,
+    token: str,
+    body: bytes,
+    base_headers: Optional[Dict[str, str]] = None,
+    *,
+    timestamp: Optional[str] = None,
+    nonce: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return auth headers plus fresh signed-heartbeat headers for the body.
+
+    Without a per-agent token no signature headers are added (the backend will
+    reject such a heartbeat with 401, which is the intended fail-closed result).
+    """
+    headers = dict(base_headers or {})
+    headers["Content-Type"] = "application/json"
+    if not token or not agent_id:
+        return headers
+    ts = str(timestamp) if timestamp is not None else str(int(datetime.now(timezone.utc).timestamp()))
+    nc = nonce or secrets.token_urlsafe(24)
+    headers["X-Agent-Timestamp"] = ts
+    headers["X-Agent-Nonce"] = nc
+    headers["X-Agent-Signature"] = compute_heartbeat_signature(agent_id, ts, nc, body, token)
+    return headers
+
+
+def compute_agent_config_sha256(config: Optional[Dict[str, Any]]) -> str:
+    """Canonical config digest identical to backend _compute_config_sha256."""
+    canonical = json.dumps(config or {}, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 class UnifiedAgent:
     """
     Metatron/Seraph Unified Security Agent v2.0
@@ -15161,50 +15218,105 @@ class UnifiedAgent:
 
         return fleet
 
+    def _registered_config_snapshot(self) -> Dict[str, Any]:
+        """The config document this agent reports at registration (drift baseline shape)."""
+        return {
+            'auto_remediate': self.config.auto_remediate,
+            'is_admin': self._is_admin,
+            'features': {
+                'vns_sync': self.config.vns_sync,
+                'ai_analysis': self.config.ai_analysis,
+                'siem_integration': self.siem.enabled,
+                'threat_hunting': self.config.threat_hunting,
+                'lan_discovery': True,
+                'vpn_enabled': True
+            }
+        }
+
+    def config_measurement(self) -> Dict[str, Any]:
+        """Q119: config measurement metadata reported with every heartbeat.
+
+        Returns config_sha256 / config (and config_version when the agent has
+        one) so the backend drift comparison receives a real reported measurement.
+        """
+        try:
+            snapshot = self._registered_config_snapshot()
+            measurement: Dict[str, Any] = {
+                "config_sha256": compute_agent_config_sha256(snapshot),
+                "config": snapshot,
+            }
+            version = getattr(self.config, "config_version", None)
+            if version:
+                measurement["config_version"] = str(version)
+            return measurement
+        except Exception as e:
+            logger.debug(f"Config measurement unavailable: {e}")
+            return {}
+
+    def build_heartbeat_payload(self) -> Dict[str, Any]:
+        exe_path = None
+        exe_hash = None
+        try:
+            exe_path = sys.executable
+            if exe_path and os.path.exists(exe_path):
+                with open(exe_path, "rb") as f:
+                    exe_hash = hashlib.sha256(f.read()).hexdigest()
+        except Exception:
+            exe_path = None
+            exe_hash = None
+        payload = {
+            "agent_id": self.config.agent_id,
+            "node_id": self.config.agent_id,
+            "executable_path": exe_path,
+            "workload_hash": exe_hash,
+            "status": "online",
+            "cpu_usage": self.telemetry.cpu_usage,
+            "memory_usage": self.telemetry.memory_usage,
+            "disk_usage": self.telemetry.disk_usage,
+            "threat_count": len(self.threat_history),
+            "network_connections": len(self.telemetry.connections),
+            "is_admin": self._is_admin,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "telemetry": asdict(self.telemetry),
+            "monitor_fleet": self._build_monitor_fleet(),
+            "edm_hits": [item[1] for item in list(self._pending_edm_hits.items())[:200]],
+            "local_ui_url": self._local_ui_url,
+        }
+        payload.update(self.config_measurement())
+        return payload
+
+    def build_signed_heartbeat_request(self, payload: Optional[Dict[str, Any]] = None) -> Tuple[bytes, Dict[str, str]]:
+        """Q117B: return (exact body bytes, signed headers) for a heartbeat."""
+        if payload is None:
+            payload = self.build_heartbeat_payload()
+        body = serialize_heartbeat_body(payload)
+        headers = build_signed_heartbeat_headers(
+            self.config.agent_id,
+            getattr(self.config, "auth_token", "") or "",
+            body,
+            self._get_auth_headers(),
+        )
+        return body, headers
+
     def heartbeat(self) -> bool:
-        """Send heartbeat to server"""
+        """Send heartbeat to server (HMAC-SHA256 signed, Q117B)"""
         if not REQUESTS_AVAILABLE or not self.config.server_url:
             return False
         
         try:
-            exe_path = None
-            exe_hash = None
-            try:
-                exe_path = sys.executable
-                if exe_path and os.path.exists(exe_path):
-                    with open(exe_path, "rb") as f:
-                        exe_hash = hashlib.sha256(f.read()).hexdigest()
-            except Exception:
-                exe_path = None
-                exe_hash = None
-
             pending_hit_items = list(self._pending_edm_hits.items())
             max_hits_per_heartbeat = 200
             outbound_hits = [item[1] for item in pending_hit_items[:max_hits_per_heartbeat]]
 
+            body, headers = self.build_signed_heartbeat_request()
             response = requests.post(
                 f"{self.config.server_url}/api/unified/agents/{self.config.agent_id}/heartbeat",
-                headers=self._get_auth_headers(),
-                json={
-                    "agent_id": self.config.agent_id,
-                    "node_id": self.config.agent_id,
-                    "executable_path": exe_path,
-                    "workload_hash": exe_hash,
-                    "status": "online",
-                    "cpu_usage": self.telemetry.cpu_usage,
-                    "memory_usage": self.telemetry.memory_usage,
-                    "disk_usage": self.telemetry.disk_usage,
-                    "threat_count": len(self.threat_history),
-                    "network_connections": len(self.telemetry.connections),
-                    "is_admin": self._is_admin,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "telemetry": asdict(self.telemetry),
-                    "monitor_fleet": self._build_monitor_fleet(),
-                    "edm_hits": outbound_hits,
-                    "local_ui_url": self._local_ui_url,
-                },
+                headers=headers,
+                data=body,
                 timeout=10
             )
+            if response.status_code in (401, 409):
+                logger.warning(f"Signed heartbeat rejected by server: HTTP {response.status_code}")
             
             self.last_heartbeat = datetime.now(timezone.utc)
             if response.status_code == 200 and outbound_hits:

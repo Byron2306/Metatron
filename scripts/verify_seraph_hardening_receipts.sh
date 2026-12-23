@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/.." && pwd))"
 cd "$REPO_DIR"
 
-PY="/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python"
-if [ ! -x "$PY" ]; then
+# Python resolution: PYTHON_BIN override -> repo .venv -> EdgeK-BEAST .venv -> python3
+if [ -n "${PYTHON_BIN:-}" ] && [ -x "${PYTHON_BIN}" ]; then
+  PY="$PYTHON_BIN"
+elif [ -x "$REPO_DIR/.venv/bin/python" ]; then
+  PY="$REPO_DIR/.venv/bin/python"
+elif [ -x "/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python" ]; then
+  PY="/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python"
+else
   PY="$(command -v python3)"
 fi
+export PYTHONDONTWRITEBYTECODE=1
 
 echo "=================================================================="
 echo "SERAPH HARDENING & REFERENCE PATTERNS — FULL VERIFICATION RECEIPT"
