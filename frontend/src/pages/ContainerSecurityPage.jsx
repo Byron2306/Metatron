@@ -12,6 +12,7 @@ import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card'
 import { Input } from '../components/ui/input';
 import { toast } from 'sonner';
 import SeraphPageHeader from '../components/SeraphPageHeader';
+import IntegrationContainersPanel from '../components/IntegrationContainersPanel';
 
 const envBackendUrl = (process.env.REACT_APP_BACKEND_URL || '').trim();
 const API = !envBackendUrl || envBackendUrl === 'undefined' || envBackendUrl === 'null'
@@ -589,6 +590,8 @@ const ContainerSecurityPage = () => {
           )}
         </CardContent>
       </Card>
+
+      <IntegrationContainersPanel />
     </div>
   );
 };

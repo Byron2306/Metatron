@@ -186,3 +186,84 @@ async def get_runtime_status(current_user: dict = Depends(get_current_user)):
         },
         "total_runtime_events": total_runtime_events,
     }
+
+
+# ============================================================================
+# STREAMLINED INTEGRATION CONTAINER MANAGEMENT
+# ============================================================================
+
+try:
+    from backend.services.integration_containers import (
+        ContainerNotFoundError,
+        ContainerSafetyLockError,
+        DockerUnavailableError,
+        execute_container_action,
+        get_integration_containers_overview,
+    )
+except ImportError:
+    from services.integration_containers import (
+        ContainerNotFoundError,
+        ContainerSafetyLockError,
+        DockerUnavailableError,
+        execute_container_action,
+        get_integration_containers_overview,
+    )
+
+
+class ContainerActionRequest(BaseModel):
+    action: str  # "start" | "stop" | "restart" | "start_with_dependencies"
+
+
+@router.get("/integrations")
+async def get_integration_containers(current_user: dict = Depends(get_current_user)):
+    """Return grouped SERAPH integration container statuses, dependency readiness, and crash-loop alerts."""
+    return get_integration_containers_overview()
+
+
+@router.get("/integrations/summary")
+async def get_integration_containers_summary():
+    """Lightweight read-only integration container health summary for local agent dashboards."""
+    overview = get_integration_containers_overview()
+    return {
+        "docker_available": overview["docker_available"],
+        "docker_unavailable_reason": overview["docker_unavailable_reason"],
+        "summary": overview["summary"],
+        "crash_loop_containers": [
+            {"name": c["name"], "restart_count": c["restart_count"], "reason": c["crash_loop_reason"]}
+            for c in overview["containers"]
+            if c["crash_loop"]
+        ],
+        "safety_locked_containers": [
+            {"name": c["name"], "lock_reason": c["lock_reason"]}
+            for c in overview["containers"]
+            if c["locked"]
+        ],
+        "checked_at": overview["checked_at"],
+    }
+
+
+@router.post("/integrations/{container_name}/action")
+async def run_integration_container_action(
+    container_name: str,
+    request: ContainerActionRequest,
+    current_user: dict = Depends(check_permission("write")),
+):
+    """Run start / stop / restart / start_with_dependencies on a registered integration container.
+
+    Safety-locked kernel/host-network sensors (seraph-falco, seraph-suricata) are hard-locked
+    and always rejected with HTTP 403.
+    """
+    try:
+        result = execute_container_action(container_name, request.action)
+    except ContainerSafetyLockError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ContainerNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except DockerUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"docker_unavailable: {exc}")
+
+    if not result.get("ok"):
+        raise HTTPException(status_code=500, detail=result.get("error") or "Container action failed")
+    return result

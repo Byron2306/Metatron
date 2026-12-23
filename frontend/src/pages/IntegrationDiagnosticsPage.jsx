@@ -23,6 +23,7 @@ import {
   Layers,
 } from 'lucide-react';
 import SeraphPageHeader from '../components/SeraphPageHeader';
+import IntegrationContainersPanel from '../components/IntegrationContainersPanel';
 
 // Visual identity for each integration tool
 const TOOL_META = {
@@ -692,6 +693,10 @@ export default function IntegrationDiagnosticsPage({
             </div>
           )}
         </div>
+      </div>
+
+      <div className="mt-6">
+        <IntegrationContainersPanel />
       </div>
     </div>
   );

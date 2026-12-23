@@ -32,6 +32,9 @@ import { Badge } from '../components/ui/badge';
 import { ScrollArea } from '../components/ui/scroll-area';
 import { toast } from 'sonner';
 import SeraphPageHeader from '../components/SeraphPageHeader';
+import AgentDriftPanel from '../components/AgentDriftPanel';
+import SeraphQualificationPosturePanel from '../components/SeraphQualificationPosturePanel';
+import IntegrationContainersPanel from '../components/IntegrationContainersPanel';
 
 const envBackendUrl = (process.env.REACT_APP_BACKEND_URL || '').trim();
 const API = !envBackendUrl || envBackendUrl === 'undefined' || envBackendUrl === 'null'
@@ -617,6 +620,15 @@ const DashboardPage = () => {
           <span>Last updated: {new Date().toLocaleTimeString()}</span>
         </div>
       </motion.div>
+
+      {/* Q119 Five-State Agent Drift & Q117B Signed Heartbeats */}
+      <AgentDriftPanel />
+
+      {/* Phase 1-4 Security Architecture & Qualification Posture */}
+      <SeraphQualificationPosturePanel />
+
+      {/* Streamlined Integration Container Manager */}
+      <IntegrationContainersPanel />
     </div>
   );
 };

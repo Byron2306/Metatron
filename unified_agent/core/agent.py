@@ -14760,6 +14760,11 @@ class UnifiedAgent:
         self.running = False
         self.registered = False
         self.last_heartbeat = None
+        self.last_heartbeat_attempt = None
+        self.last_heartbeat_status: Optional[int] = None
+        self.last_heartbeat_error: Optional[str] = None
+        self.last_heartbeat_signed: bool = False
+        self.expected_config_sha256: Optional[str] = None
 
         # Optional bridge-owned monitor provider. The monolithic core owns
         # in-process monitors; host/integration surfaces may augment the
@@ -15309,14 +15314,22 @@ class UnifiedAgent:
             outbound_hits = [item[1] for item in pending_hit_items[:max_hits_per_heartbeat]]
 
             body, headers = self.build_signed_heartbeat_request()
+            self.last_heartbeat_attempt = datetime.now(timezone.utc)
+            self.last_heartbeat_signed = bool(headers.get("x-agent-signature"))
             response = requests.post(
                 f"{self.config.server_url}/api/unified/agents/{self.config.agent_id}/heartbeat",
                 headers=headers,
                 data=body,
                 timeout=10
             )
+            self.last_heartbeat_status = response.status_code
             if response.status_code in (401, 409):
                 logger.warning(f"Signed heartbeat rejected by server: HTTP {response.status_code}")
+                self.last_heartbeat_error = f"HTTP {response.status_code} (signature/replay rejected)"
+            elif response.status_code != 200:
+                self.last_heartbeat_error = f"HTTP {response.status_code}"
+            else:
+                self.last_heartbeat_error = None
             
             self.last_heartbeat = datetime.now(timezone.utc)
             if response.status_code == 200 and outbound_hits:
@@ -15325,8 +15338,81 @@ class UnifiedAgent:
             return response.status_code == 200
             
         except Exception as e:
+            self.last_heartbeat_attempt = datetime.now(timezone.utc)
+            self.last_heartbeat_error = str(e)
             logger.debug(f"Heartbeat failed: {e}")
             return False
+
+    def get_q117b_q119_telemetry(self, stale_threshold_seconds: int = 300) -> Dict[str, Any]:
+        '''Return non-secret Q117B heartbeat signing, Q119 drift, and Phase 1-4 agent posture.'''
+        token_configured = bool(getattr(self.config, "auth_token", None))
+        signing_active = bool(self.last_heartbeat_signed or token_configured)
+        sync_mode = "connected" if (self.registered and getattr(self.config, "server_url", None)) else "local-only"
+
+        measurement = self.config_measurement()
+        config_sha = measurement.get("config_sha256")
+        config_version = measurement.get("config_version") or getattr(self.config, "config_version", None)
+        expected_sha = self.expected_config_sha256
+
+        now = datetime.now(timezone.utc)
+        age_seconds: Optional[int] = None
+        if self.last_heartbeat is None:
+            drift_state = "NEVER_REPORTED"
+            drift_reason = "no_heartbeat_accepted_yet"
+        else:
+            hb_dt = self.last_heartbeat if self.last_heartbeat.tzinfo else self.last_heartbeat.replace(tzinfo=timezone.utc)
+            age_seconds = max(0, int((now - hb_dt).total_seconds()))
+            if age_seconds > stale_threshold_seconds:
+                drift_state = "STALE"
+                drift_reason = f"heartbeat_age_{age_seconds}s_exceeds_{stale_threshold_seconds}s"
+            elif not config_sha:
+                drift_state = "UNKNOWN"
+                drift_reason = "config_measurement_unavailable"
+            elif expected_sha and config_sha != expected_sha:
+                drift_state = "DRIFTED"
+                drift_reason = "config_sha256_mismatch"
+            elif expected_sha and config_sha == expected_sha and self.last_heartbeat_status == 200:
+                drift_state = "IN_SYNC"
+                drift_reason = "fresh_verified_measurement_matches_baseline"
+            elif self.last_heartbeat_status == 200:
+                drift_state = "UNKNOWN"
+                drift_reason = "baseline_expected_sha256_unverified_locally"
+            else:
+                drift_state = "UNKNOWN"
+                drift_reason = f"last_heartbeat_status_{self.last_heartbeat_status}"
+
+        return {
+            "heartbeat_auth": {
+                "mode": "HMAC-SHA256 (Q117B)",
+                "signing_active": signing_active,
+                "token_configured": token_configured,
+                "last_heartbeat": self.last_heartbeat.isoformat() if self.last_heartbeat else None,
+                "last_attempt": self.last_heartbeat_attempt.isoformat() if self.last_heartbeat_attempt else None,
+                "last_http_status": self.last_heartbeat_status,
+                "last_error": self.last_heartbeat_error,
+                "sync_mode": sync_mode,
+            },
+            "config_measurement": {
+                "config_version": str(config_version) if config_version else None,
+                "config_sha256": config_sha,
+                "config_sha256_short": str(config_sha)[:12] if config_sha else None,
+                "expected_config_sha256": expected_sha,
+            },
+            "drift": {
+                "drift_state": drift_state,
+                "reason": drift_reason,
+                "heartbeat_age_seconds": age_seconds,
+                "stale_threshold_seconds": stale_threshold_seconds,
+                "source": "agent_local",
+            },
+            "phase1_4_capabilities": {
+                "signed_heartbeats_q117b": True,
+                "five_state_drift_q119": True,
+                "config_measurement": bool(config_sha),
+                "zeek_safe_log_parsing": True,
+                "policy_telemetry_ready": True,
+            },
+        }
     
     def get_status(self) -> Dict:
         """Get agent status"""
@@ -15356,7 +15442,8 @@ class UnifiedAgent:
                 "cpu_usage": self.telemetry.cpu_usage,
                 "memory_usage": self.telemetry.memory_usage,
                 "disk_usage": self.telemetry.disk_usage
-            }
+            },
+            **self.get_q117b_q119_telemetry(),
         }
     
     def get_dashboard_data(self) -> Dict:
