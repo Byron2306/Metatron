@@ -1233,3 +1233,178 @@ class RansomwareProtectionManager:
 
 # Global instance
 ransomware_protection = RansomwareProtectionManager()
+
+
+# =============================================================================
+# FILE INTEGRITY MONITORING (FIM) & BACKGROUND CANARY WATCHER
+# =============================================================================
+
+_FIM_EXCLUDED_PREFIXES = (
+    "/etc/arda",
+    "/var/lib/arda",
+    "/usr/lib/arda",
+    "/usr/local/libexec/arda",
+    "/sys/fs/bpf",
+)
+
+
+class FileIntegrityMonitor:
+    """SHA-256 + mtime File Integrity Monitor for watched non-ARDA files/directories."""
+
+    def __init__(self, watched_paths: Optional[List[str]] = None, db=None) -> None:
+        self._db = db
+        self.watched_paths: List[Path] = [Path(p) for p in (watched_paths or [])]
+        self.baseline: Dict[str, Dict[str, Any]] = {}
+        self.events: List[Dict[str, Any]] = []
+
+    def set_database(self, db) -> None:
+        self._db = db
+
+    @staticmethod
+    def _is_excluded(path: Path) -> bool:
+        s = str(path.resolve())
+        return any(s == pre or s.startswith(pre + "/") for pre in _FIM_EXCLUDED_PREFIXES)
+
+    @staticmethod
+    def _hash_path(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _iter_files(self) -> List[Path]:
+        files: List[Path] = []
+        for wp in self.watched_paths:
+            if not wp.exists() or self._is_excluded(wp):
+                continue
+            if wp.is_file():
+                files.append(wp)
+            elif wp.is_dir():
+                for item in sorted(wp.rglob("*")):
+                    if item.is_file() and not self._is_excluded(item):
+                        files.append(item)
+        return files
+
+    def build_baseline(self) -> Dict[str, Any]:
+        self.baseline.clear()
+        for fp in self._iter_files():
+            try:
+                st = fp.stat()
+                self.baseline[str(fp)] = {
+                    "sha256": self._hash_path(fp),
+                    "mtime": st.st_mtime,
+                    "size": st.st_size,
+                }
+            except OSError:
+                continue
+        return {"baselined_files": len(self.baseline)}
+
+    async def check_integrity(self) -> List[Dict[str, Any]]:
+        if not self.baseline:
+            self.build_baseline()
+            return []
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        current_files = {str(fp): fp for fp in self._iter_files()}
+        detected: List[Dict[str, Any]] = []
+
+        # Detect modifications and deletions
+        for path_str, base_info in list(self.baseline.items()):
+            fp = current_files.get(path_str)
+            if fp is None or not fp.exists():
+                ev = {
+                    "event_type": "fim_deleted",
+                    "file_path": path_str,
+                    "expected_sha256": base_info["sha256"],
+                    "timestamp": now_iso,
+                }
+                detected.append(ev)
+                self.baseline.pop(path_str, None)
+                continue
+            try:
+                st = fp.stat()
+                new_sha = self._hash_path(fp)
+            except OSError:
+                continue
+            if new_sha != base_info["sha256"]:
+                ev = {
+                    "event_type": "fim_modified",
+                    "file_path": path_str,
+                    "expected_sha256": base_info["sha256"],
+                    "actual_sha256": new_sha,
+                    "size": st.st_size,
+                    "timestamp": now_iso,
+                }
+                detected.append(ev)
+                self.baseline[path_str] = {"sha256": new_sha, "mtime": st.st_mtime, "size": st.st_size}
+
+        # Detect unexpected new files
+        for path_str, fp in current_files.items():
+            if path_str not in self.baseline:
+                try:
+                    st = fp.stat()
+                    new_sha = self._hash_path(fp)
+                except OSError:
+                    continue
+                ev = {
+                    "event_type": "fim_created",
+                    "file_path": path_str,
+                    "actual_sha256": new_sha,
+                    "size": st.st_size,
+                    "timestamp": now_iso,
+                }
+                detected.append(ev)
+                self.baseline[path_str] = {"sha256": new_sha, "mtime": st.st_mtime, "size": st.st_size}
+
+        for ev in detected:
+            self.events.append(ev)
+            await self._emit_fim_alert(ev)
+
+        return detected
+
+    async def _emit_fim_alert(self, ev: Dict[str, Any]) -> None:
+        try:
+            try:
+                from telemetry_pipeline import telemetry_pipeline
+            except ImportError:
+                from backend.telemetry_pipeline import telemetry_pipeline
+
+            if self._db is not None and telemetry_pipeline._db is None:
+                telemetry_pipeline.set_database(self._db)
+
+            await telemetry_pipeline.ingest_normalized_alert(
+                {
+                    "source": "fim",
+                    "title": f"FIM Integrity Alert ({ev['event_type']}): {Path(ev['file_path']).name}",
+                    "rule_name": ev["event_type"],
+                    "message": f"Watched file {ev['file_path']} triggered {ev['event_type']}",
+                    "severity": "high",
+                    "host_id": "lenovo-host",
+                    "file_path": ev["file_path"],
+                    "mitre_technique": "T1565",
+                    "mitre_tactic": "Impact",
+                    "timestamp": ev["timestamp"],
+                },
+                evaluate_sigma=False,
+                correlate=True,
+            )
+        except Exception as exc:
+            logger.warning("Failed to emit FIM alert: %s", exc)
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "watched_paths": [str(p) for p in self.watched_paths],
+            "baselined_files": len(self.baseline),
+            "total_events": len(self.events),
+            "recent_events": self.events[-20:],
+        }
+
+
+fim_monitor = FileIntegrityMonitor(
+    watched_paths=[
+        p.strip()
+        for p in os.environ.get("SERAPH_FIM_PATHS", "/etc/passwd,/etc/group,/etc/hosts").split(",")
+        if p.strip()
+    ]
+)

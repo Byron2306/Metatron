@@ -87,7 +87,7 @@ services:
       - ELASTICSEARCH_PASSWORD=${ELASTICSEARCH_PASSWORD:-}
       - ELASTICSEARCH_API_KEY=${ELASTICSEARCH_API_KEY:-}
       - OLLAMA_URL=${OLLAMA_URL:-http://ollama:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
       - LOCAL_LLM_ENABLED=${LOCAL_LLM_ENABLED:-false}
       - SERAPH_QUANTUM_MODE=${SERAPH_QUANTUM_MODE:-simulation}
       - CUCKOO_API_URL=${CUCKOO_API_URL:-http://cuckoo:1337}
@@ -350,7 +350,7 @@ services:
       ollama:
         condition: service_started
     entrypoint: ["/bin/sh", "-c"]
-    command: ["ollama pull ${OLLAMA_MODEL:-mistral} || true"]
+    command: ["ollama pull ${OLLAMA_MODEL:-qwen2.5:3b} || true"]
     networks:
       - seraph-network
     profiles:
@@ -532,18 +532,19 @@ services:
             exit 1
           fi
         fi
-        /opt/arkime/db/db.pl "${ARKIME_ELASTICSEARCH:-http://127.0.0.1:9201}" init --ifneeded --shards 1 --replicas 0 || true
+        umask 077
+        RUNTIME_CFG=/tmp/arkime-runtime.ini
+        cp /opt/arkime/etc/config.ini "$$RUNTIME_CFG"
+        chmod 600 "$$RUNTIME_CFG"
+        {
+          echo "elasticsearch=${ARKIME_ELASTICSEARCH:-http://127.0.0.1:9201}"
+          echo "interface=$${CAPTURE_IFACE}"
+          echo "passwordSecret=${ARKIME_PASSWORD_SECRET:-metatron-local-lab-secret}"
+        } >> "$$RUNTIME_CFG"
+        /opt/arkime/db/db.pl --config "$$RUNTIME_CFG" init --ifneeded --shards 1 --replicas 0 || true
         exec /opt/arkime/bin/capture \
-          -c /opt/arkime/etc/config.ini \
+          -c "$$RUNTIME_CFG" \
           -n "${ARKIME_NODE:-metatron-lab}" \
-          -o "elasticsearch=${ARKIME_ELASTICSEARCH:-http://127.0.0.1:9201}" \
-          -o "interface=$${CAPTURE_IFACE}" \
-          -o "pcapDir=/opt/arkime/raw" \
-          -o "dropUser=root" \
-          -o "dropGroup=root" \
-          -o "snapLen=65535" \
-          -o "pcapReadMethod=libpcap" \
-          -o "passwordSecret=${ARKIME_PASSWORD_SECRET:-metatron-local-lab-secret}" \
           --host "${ARKIME_HOST:-127.0.0.1}"
     volumes:
       - ./config/arkime/config.ini:/opt/arkime/etc/config.ini:ro
@@ -1124,7 +1125,7 @@ services:
       - MONGO_URL=mongodb://127.0.0.1:27017
       - DB_NAME=seraph_ai_defense
       - OLLAMA_URL=http://ollama:11434
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
       - SERAPH_STATE_DIR=/app/state
       - SERAPH_WIREGUARD_DIR=/var/lib/seraph-agent/wireguard-configs
       - SERAPH_AGENT_UPDATE_INTERVAL=${SERAPH_AGENT_UPDATE_INTERVAL:-300}

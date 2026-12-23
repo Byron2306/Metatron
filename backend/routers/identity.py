@@ -712,3 +712,15 @@ async def enroll_voice_identity(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Voice enrollment failed: {str(e)}")
+
+
+@router.get("/host-audit")
+async def get_linux_host_identity_audit(current_user: dict = Depends(get_current_user)):
+    """Run Linux host identity audit (UID-0, privilege groups, SSH authorized_keys, auth failure bursts)."""
+    try:
+        from identity_protection import linux_host_identity_monitor
+    except ImportError:
+        from backend.identity_protection import linux_host_identity_monitor
+    from .dependencies import get_db
+
+    return await linux_host_identity_monitor.run_audit(db=get_db(), emit_alerts=True)

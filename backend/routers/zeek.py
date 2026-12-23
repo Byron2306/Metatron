@@ -199,6 +199,7 @@ async def zeek_beaconing(
     min_events: int = Query(8, ge=3, le=200),
     max_jitter_seconds: float = Query(3.0, ge=0.5, le=60.0),
     limit: int = Query(25, ge=1, le=100),
+    include_internal: bool = Query(False),
     current_user: dict = Depends(get_current_user),
 ):
     conn_records, available, message = _parse_zeek_log("conn", 3000)
@@ -212,6 +213,14 @@ async def zeek_beaconing(
         ts = rec.get("ts")
         if not src or not dst or ts is None:
             continue
+        if not include_internal:
+            try:
+                from telemetry_pipeline import NoiseFilter
+            except ImportError:
+                from backend.telemetry_pipeline import NoiseFilter
+            suppressed, _ = NoiseFilter.should_suppress_zeek_beacon(str(src), str(dst))
+            if suppressed:
+                continue
         try:
             tsf = float(ts)
         except Exception:
@@ -291,5 +300,51 @@ async def zeek_dns_tunneling(
     return {
         "available": True,
         "count": len(detections),
+        "detections": detections[:limit],
+    }
+
+
+@router.get("/detections/suspicious-dns")
+async def zeek_suspicious_dns(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
+    """Detect likely DGA / suspicious DNS queries with entropy, vowel/consonant ratio, and benign allowlist."""
+    try:
+        from telemetry_pipeline import is_dga_domain
+    except ImportError:
+        from backend.telemetry_pipeline import is_dga_domain
+
+    dns_records, available, message = _parse_zeek_log("dns", 5000)
+    if not available:
+        return {"available": False, "message": message, "detections": [], "count": 0}
+
+    detections = []
+    seen = set()
+    suppressed_count = 0
+    for rec in dns_records:
+        query = str(rec.get("query") or "").strip().lower()
+        if not query or query in seen:
+            continue
+        is_dga, metrics = is_dga_domain(query)
+        if not is_dga:
+            suppressed_count += 1
+            continue
+        seen.add(query)
+        detections.append({
+            "query": query,
+            "src_ip": rec.get("id.orig_h"),
+            "dest_ip": rec.get("id.resp_h"),
+            "entropy": metrics.get("entropy"),
+            "consonant_ratio": metrics.get("consonant_ratio"),
+            "reason": metrics.get("reason"),
+            "confidence": "high" if (metrics.get("entropy") or 0) >= 3.85 else "medium",
+        })
+
+    detections.sort(key=lambda d: d.get("entropy") or 0, reverse=True)
+    return {
+        "available": True,
+        "count": len(detections),
+        "suppressed_benign_count": suppressed_count,
         "detections": detections[:limit],
     }

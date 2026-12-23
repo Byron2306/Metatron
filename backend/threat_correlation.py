@@ -532,6 +532,7 @@ class ThreatCorrelationEngine:
         
         self.threat_intel = None  # Will be set from threat_intel module
         self.correlation_cache: Dict[str, CorrelationResult] = {}
+        self._incidents_cache: Dict[str, Dict[str, Any]] = {}
         self.auto_correlate_enabled = True
         self._initialized = True
     
@@ -1282,10 +1283,127 @@ class ThreatCorrelationEngine:
         """Get cached correlation result"""
         return self.correlation_cache.get(threat_id)
     
+    async def correlate_alerts_to_incidents(
+        self,
+        db=None,
+        alerts: Optional[List[Dict[str, Any]]] = None,
+        window_minutes: int = 30,
+    ) -> List[Dict[str, Any]]:
+        """Group alerts and threats by host/agent, IP, process, and MITRE tactic into real incidents."""
+        target_db = db if db is not None else self._db
+        items: List[Dict[str, Any]] = []
+        if alerts is not None:
+            items.extend(alerts)
+        elif target_db is not None:
+            try:
+                db_alerts = await target_db.alerts.find({}, {"_id": 0}).sort("timestamp", -1).to_list(200)
+                items.extend(db_alerts)
+            except Exception:
+                pass
+            try:
+                db_threats = await target_db.threats.find({}, {"_id": 0}).sort("timestamp", -1).to_list(100)
+                for t in db_threats:
+                    items.append({
+                        "id": t.get("id"),
+                        "source": t.get("type", "threat"),
+                        "title": t.get("name", "Threat"),
+                        "severity": t.get("severity", "high"),
+                        "host_id": t.get("host_id") or "lenovo-host",
+                        "source_ip": t.get("source_ip", ""),
+                        "dest_ip": t.get("target_ip", ""),
+                        "mitre_technique": t.get("mitre_technique"),
+                        "mitre_tactic": t.get("mitre_tactic"),
+                        "timestamp": t.get("timestamp") or t.get("created_at"),
+                    })
+            except Exception:
+                pass
+
+        if not items:
+            return []
+
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(minutes=window_minutes)
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+        rank_to_sev = {4: "critical", 3: "high", 2: "medium", 1: "low", 0: "info"}
+
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for item in items:
+            ts_raw = item.get("last_seen") or item.get("timestamp")
+            if ts_raw:
+                try:
+                    dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt < cutoff:
+                        continue
+                except Exception:
+                    pass
+            host = str(item.get("host_id") or item.get("agent_id") or "lenovo-host").lower()
+            pivot = (
+                str(item.get("source_ip") or "").strip()
+                or str(item.get("dest_ip") or "").strip()
+                or str(item.get("process_name") or "").strip()
+                or str(item.get("mitre_tactic") or "general").strip()
+            ).lower()
+            gkey = f"{host}|{pivot}"
+            groups.setdefault(gkey, []).append(item)
+
+        incidents: List[Dict[str, Any]] = []
+        for gkey, group_items in groups.items():
+            max_rank = max(sev_rank.get(str(i.get("severity", "low")).lower(), 1) for i in group_items)
+            if len(group_items) < 2 and max_rank < 3:
+                continue
+
+            inc_hash = hashlib.sha256(gkey.encode("utf-8")).hexdigest()[:12]
+            incident_id = f"inc_{inc_hash}"
+            hosts = sorted({str(i.get("host_id") or i.get("agent_id") or "lenovo-host") for i in group_items})
+            source_ips = sorted({str(i.get("source_ip")) for i in group_items if i.get("source_ip")})
+            dest_ips = sorted({str(i.get("dest_ip")) for i in group_items if i.get("dest_ip")})
+            techniques = sorted({str(i.get("mitre_technique")) for i in group_items if i.get("mitre_technique")})
+            tactics = sorted({str(i.get("mitre_tactic")) for i in group_items if i.get("mitre_tactic")})
+            sources = sorted({str(i.get("source") or "telemetry") for i in group_items})
+            alert_ids = [str(i.get("id")) for i in group_items if i.get("id")]
+
+            if len(tactics) >= 2 or len(sources) >= 2:
+                max_rank = min(4, max_rank + 1)
+
+            incident_doc = {
+                "id": incident_id,
+                "correlation_key": gkey,
+                "title": f"Correlated Incident on {hosts[0]} ({', '.join(sources[:3])})",
+                "severity": rank_to_sev.get(max_rank, "medium"),
+                "status": "open",
+                "hosts": hosts,
+                "source_ips": source_ips,
+                "dest_ips": dest_ips,
+                "sources": sources,
+                "mitre_techniques": techniques,
+                "mitre_tactics": tactics,
+                "alert_ids": alert_ids[:50],
+                "event_count": len(group_items),
+                "updated_at": now.isoformat(),
+                "created_at": now.isoformat(),
+            }
+            incidents.append(incident_doc)
+            self._incidents_cache[incident_id] = incident_doc
+
+            if target_db is not None:
+                await target_db.incidents.update_one(
+                    {"id": incident_id},
+                    {
+                        "$set": {k: v for k, v in incident_doc.items() if k != "created_at"},
+                        "$setOnInsert": {"created_at": now.isoformat()},
+                    },
+                    upsert=True,
+                )
+
+        return incidents
+
     def get_stats(self) -> Dict[str, Any]:
         """Get correlation engine statistics"""
         return {
             "cached_correlations": len(self.correlation_cache),
+            "correlated_incidents": len(getattr(self, "_incidents_cache", {})),
             "auto_correlate_enabled": self.auto_correlate_enabled,
             "known_threat_actors": len(THREAT_ACTORS),
             "campaign_patterns": len(CAMPAIGN_PATTERNS)

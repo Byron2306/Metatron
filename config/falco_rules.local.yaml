@@ -1,0 +1,56 @@
+# SERAPH Tuned Local Falco Rules (ready for live rollout)
+# 1. Suppresses BloodHound / Postgres pg_isready healthcheck reading /etc/shadow
+# 2. Adds high-signal Linux intrusion & persistence detections
+
+- list: seraph_healthcheck_procs
+  items: [pg_isready]
+
+- macro: seraph_is_pg_healthcheck
+  condition: (proc.name in (seraph_healthcheck_procs) or proc.cmdline contains "pg_isready")
+
+# Override Read sensitive file untrusted to exclude pg_isready healthcheck noise
+- rule: Read sensitive file untrusted
+  override:
+    condition: append
+  condition: and not seraph_is_pg_healthcheck
+
+- rule: SERAPH Linux Reverse Shell Spawned
+  desc: Detects interactive shell spawned with /dev/tcp or socket redirection
+  condition: >
+    spawned_process and
+    (
+      (proc.name in (bash, sh, dash, zsh) and (proc.cmdline contains "/dev/tcp/" or proc.cmdline contains "0>&1")) or
+      (proc.name in (nc, ncat, netcat, socat) and (proc.cmdline contains " -e " or proc.cmdline contains "exec:")) or
+      (proc.name in (python, python3, perl, ruby) and proc.cmdline contains "pty.spawn")
+    )
+  output: >
+    SERAPH reverse shell detected (user=%user.name proc=%proc.name pid=%proc.pid cmdline=%proc.cmdline container=%container.name)
+  priority: CRITICAL
+  tags: [seraph, execution, mitre_execution, T1059]
+
+- rule: SERAPH Unauthorized Sudoers or SSH Authorized Keys Modification
+  desc: Detects writes to /etc/sudoers, /etc/sudoers.d, or SSH authorized_keys
+  condition: >
+    open_write and
+    (
+      fd.name startswith /etc/sudoers or
+      fd.name endswith /authorized_keys
+    ) and
+    not proc.name in (visudo, dpkg, apt, apt-get)
+  output: >
+    SERAPH privilege/SSH persistence file modified (user=%user.name proc=%proc.name file=%fd.name cmdline=%proc.cmdline)
+  priority: HIGH
+  tags: [seraph, persistence, mitre_persistence, T1098]
+
+- rule: SERAPH Container Escape Attempt via Host Mount or Nsenter
+  desc: Detects nsenter, unshare, or mounting host filesystems from inside a container
+  condition: >
+    container and spawned_process and
+    (
+      proc.name in (nsenter, unshare) or
+      (proc.name = mount and (proc.cmdline contains "/host" or proc.cmdline contains "cgroup"))
+    )
+  output: >
+    SERAPH container escape attempt (container=%container.name proc=%proc.name cmdline=%proc.cmdline user=%user.name)
+  priority: CRITICAL
+  tags: [seraph, container, mitre_privilege_escalation, T1611]

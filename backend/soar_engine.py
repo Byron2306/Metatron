@@ -1945,89 +1945,192 @@ class SOAREngine:
         # STANDARD ACTIONS
         # =================================================================
         
+        async def _dispatch_agent_command(cmd_type: str, cmd_params: Dict[str, Any]) -> Dict[str, Any]:
+            cmd_id = f"cmd_{cmd_type}_{uuid.uuid4().hex[:10]}"
+            agent_target = host_id or os.environ.get("SERAPH_DEFAULT_AGENT_ID", "seraph-unified-agent")
+            cmd_doc = {
+                "id": cmd_id,
+                "command_id": cmd_id,
+                "agent_id": agent_target,
+                "command_type": cmd_type,
+                "params": cmd_params,
+                "status": "pending",
+                "execution_id": execution_id,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "source": "soar_engine",
+            }
+            if db is not None:
+                await db.agent_commands.insert_one(cmd_doc)
+            return {"command_id": cmd_id, "agent_id": agent_target, "command_type": cmd_type, "queued": True}
+
         if action == PlaybookAction.BLOCK_IP:
             ip = event.get("source_ip") or params.get("ip")
-            duration = params.get("duration", 3600)
-            logger.info(f"SOAR: Blocking IP {ip} for {duration}s")
-            result.update({"blocked_ip": ip, "duration": duration, "status": "blocked"})
-        
-        elif action == PlaybookAction.KILL_PROCESS:
+            duration = int(params.get("duration", 3600))
+            duration_hours = max(1, duration // 3600)
+            try:
+                from threat_response import FirewallManager, ResponseStatus
+            except ImportError:
+                from backend.threat_response import FirewallManager, ResponseStatus
+            fw_res = await FirewallManager.block_ip(
+                str(ip or ""),
+                reason=str(params.get("reason") or event.get("event_type") or "soar_playbook"),
+                duration_hours=duration_hours,
+                agent_id=host_id,
+                db=db,
+            )
+            logger.info(f"SOAR: FirewallManager.block_ip({ip}) -> {fw_res.status.value}")
+            result.update({
+                "blocked_ip": ip,
+                "duration": duration,
+                "status": "blocked" if fw_res.status == ResponseStatus.SUCCESS else "failed",
+                "message": fw_res.message,
+                "details": fw_res.details,
+            })
+
+        elif action in (PlaybookAction.KILL_PROCESS, PlaybookAction.KILL_PROCESS_TREE):
             pid = event.get("pid") or params.get("pid")
-            force = params.get("force", False)
-            logger.info(f"SOAR: Killing process {pid} (force={force})")
-            result.update({"killed_pid": pid, "force": force, "status": "terminated"})
-        
+            force = bool(params.get("force", False))
+            cmd_name = "kill_process_tree" if action == PlaybookAction.KILL_PROCESS_TREE else "kill_process"
+            if pid is None:
+                result.update({"status": "failed", "error": "No PID provided"})
+            else:
+                try:
+                    pid_int = int(pid)
+                except (TypeError, ValueError):
+                    result.update({"status": "failed", "error": f"Invalid PID: {pid}"})
+                else:
+                    if pid_int <= 1:
+                        result.update({"status": "denied", "blocked_by_safety": True, "error": f"Refusing to kill protected PID {pid_int}"})
+                    else:
+                        dispatch = await _dispatch_agent_command(cmd_name, {"pid": pid_int, "force": force})
+                        logger.info(f"SOAR: Dispatched {cmd_name} for PID {pid_int} -> {dispatch['command_id']}")
+                        result.update({
+                            "killed_pid": pid_int,
+                            "force": force,
+                            "status": "dispatched",
+                            "command_id": dispatch["command_id"],
+                            "agent_id": dispatch["agent_id"],
+                            "command_type": cmd_name,
+                        })
+
         elif action == PlaybookAction.QUARANTINE_FILE:
             file_path = event.get("file_path") or params.get("path") or params.get("paths")
             auto_sandbox = params.get("auto_sandbox", False)
-            
-            # Create quarantine pipeline item
             item_id = f"quar_{uuid.uuid4().hex[:12]}"
+            resolved_path = file_path if isinstance(file_path, str) else str(file_path or "")
+            dispatch = None
+            local_q = None
+            if resolved_path and Path(resolved_path).exists() and Path(resolved_path).is_file():
+                try:
+                    from unified_agent.core.host_containment import quarantine_file_safe
+                    local_q = quarantine_file_safe(resolved_path, reason=f"soar:{execution_id or 'manual'}")
+                except Exception:
+                    local_q = None
+            if not (local_q and local_q.get("quarantined")):
+                dispatch = await _dispatch_agent_command("quarantine_file", {"filepath": resolved_path, "reason": "soar_playbook"})
+
+            q_path = (local_q or {}).get("quarantine_path") or f"/var/seraph/quarantine/{item_id}"
+            q_sha = (local_q or {}).get("sha256") or event.get("file_hash")
             quarantine_item = QuarantinePipelineItem(
-                item_id=item_id,
+                item_id=(local_q or {}).get("quarantine_id") or item_id,
                 item_type="file",
                 source_host=host_id or "unknown",
-                source_path=file_path if isinstance(file_path, str) else str(file_path),
-                quarantine_path=f"/var/seraph/quarantine/{item_id}",
-                hash_sha256=event.get("file_hash"),
+                source_path=resolved_path,
+                quarantine_path=q_path,
+                hash_sha256=q_sha,
                 hash_md5=event.get("file_md5"),
-                size_bytes=event.get("file_size", 0),
+                size_bytes=(local_q or {}).get("size_bytes") or event.get("file_size", 0),
                 quarantined_at=datetime.now(timezone.utc).isoformat(),
                 playbook_id=event.get("playbook_id", "manual"),
                 execution_id=execution_id or "unknown",
-                stage="quarantined"
+                stage="quarantined" if (local_q and local_q.get("quarantined")) else "dispatched_to_agent",
             )
-            self.quarantine_pipeline[item_id] = quarantine_item
-            
-            logger.info(f"SOAR: Quarantining file {file_path} -> {item_id}")
+            self.quarantine_pipeline[quarantine_item.item_id] = quarantine_item
+            if db is not None:
+                await db.quarantine_items.insert_one(quarantine_item.to_dict())
+
+            logger.info(f"SOAR: Quarantined/dispatched file {resolved_path} -> {quarantine_item.item_id}")
             result.update({
-                "quarantined": file_path,
-                "quarantine_id": item_id,
+                "quarantined": resolved_path,
+                "quarantine_id": quarantine_item.item_id,
+                "quarantine_path": q_path,
+                "sha256": q_sha,
                 "auto_sandbox": auto_sandbox,
-                "pipeline_stage": "quarantined",
-                "status": "quarantined"
+                "pipeline_stage": quarantine_item.stage,
+                "command_id": (dispatch or {}).get("command_id"),
+                "status": "quarantined" if (local_q and local_q.get("quarantined")) else "dispatched",
             })
-        
+
         elif action == PlaybookAction.SEND_ALERT:
-            channels = params.get("channels", ["slack"])
+            channels = params.get("channels", ["mongodb"])
             priority = params.get("priority", "medium")
             template = params.get("template")
-            logger.info(f"SOAR: Sending alert to {channels} with priority {priority}")
+            alert_id = f"soar_alert_{uuid.uuid4().hex[:12]}"
+            alert_doc = {
+                "id": alert_id,
+                "source": "soar",
+                "title": str(params.get("title") or event.get("title") or f"SOAR Alert ({template or priority})"),
+                "message": str(params.get("message") or event.get("message") or f"Playbook {event.get('playbook_id', 'manual')} alert"),
+                "severity": str(priority).lower(),
+                "status": "open",
+                "host_id": host_id or "lenovo-host",
+                "source_ip": event.get("source_ip", ""),
+                "channels": channels,
+                "execution_id": execution_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            if db is not None:
+                await db.alerts.insert_one(alert_doc)
+            logger.info(f"SOAR: Persisted real alert {alert_id} (priority={priority}, channels={channels})")
             result.update({
+                "alert_id": alert_id,
                 "channels_notified": channels,
                 "priority": priority,
                 "template": template,
-                "status": "sent"
+                "persisted": db is not None,
+                "status": "sent",
             })
-        
+
         elif action == PlaybookAction.ISOLATE_ENDPOINT:
-            hard_isolation = params.get("hard_isolation", False)
-            block_network = params.get("block_network", True)
-            block_usb = params.get("block_usb", False)
-            preserve_state = params.get("preserve_state", True)
-            
-            # Update escalation state
+            hard_isolation = bool(params.get("hard_isolation", False))
+            block_network = bool(params.get("block_network", True))
+            block_usb = bool(params.get("block_usb", False))
+            preserve_state = bool(params.get("preserve_state", True))
+
             if host_id:
                 self._update_escalation_state(
                     host_id, session_id,
                     DefenseEscalationLevel.ISOLATE,
-                    "endpoint isolation triggered"
+                    "endpoint isolation triggered",
                 )
-            
-            logger.info(f"SOAR: Isolating endpoint {host_id} (hard={hard_isolation})")
+
+            dispatch = await _dispatch_agent_command(
+                "isolate_host",
+                {
+                    "hard_isolation": hard_isolation,
+                    "block_network": block_network,
+                    "block_usb": block_usb,
+                    "preserve_state": preserve_state,
+                    "dry_run": bool(params.get("dry_run", False)),
+                },
+            )
+            logger.info(f"SOAR: Dispatched isolate_host to agent {dispatch['agent_id']} (cmd={dispatch['command_id']})")
             result.update({
-                "isolated_agent": host_id,
+                "isolated_agent": dispatch["agent_id"],
+                "command_id": dispatch["command_id"],
                 "network_blocked": block_network,
                 "usb_blocked": block_usb,
                 "hard_isolation": hard_isolation,
                 "preserve_state": preserve_state,
-                "status": "isolated"
+                "status": "dispatched",
             })
-        
+
         elif action == PlaybookAction.COLLECT_FORENSICS:
             forensics_id = f"forensics_{uuid.uuid4().hex[:12]}"
             params_copy = dict(params)
-            logger.info(f"SOAR: Collecting forensics data -> {forensics_id}")
+            dispatch = await _dispatch_agent_command("capture_triage_bundle", {"forensics_id": forensics_id, **params_copy})
+            logger.info(f"SOAR: Dispatched capture_triage_bundle -> {dispatch['command_id']} ({forensics_id})")
+            result.update({"forensics_id": forensics_id, "command_id": dispatch["command_id"], "agent_id": dispatch["agent_id"], "status": "dispatched"})
             result.update({
                 "forensics_id": forensics_id,
                 "forensics_collected": True,

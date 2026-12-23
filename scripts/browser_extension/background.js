@@ -5,16 +5,12 @@
  */
 
 // Configuration
-let SERAPH_SERVER = 'http://localhost:8001';
+let SERAPH_SERVER = 'https://127.0.0.1:3443';
 const BLOCKLIST_UPDATE_INTERVAL = 60000; // 1 minute
 const COMMAND_POLL_INTERVAL = 5000; // 5 seconds
 
 // Threat databases
-let maliciousDomains = new Set([
-  'malware-test.com', 'phishing-example.org', 'evil-download.net',
-  'credential-steal.xyz', 'cryptominer.io', 'ransomware-delivery.com',
-  'fake-login.net', 'password-stealer.org', 'trojan-download.com'
-]);
+let maliciousDomains = new Set(); // Populated dynamically from /api/extension/blocklist
 
 let blockedUrls = new Set();
 

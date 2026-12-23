@@ -1198,8 +1198,38 @@ class ThreatHuntingEngine:
             
             if 'ports' in network_ind:
                 if remote_port in network_ind['ports']:
-                    matched_indicators.append(f"indicator_port:{remote_port}")
-                    confidence += 0.3
+                    common_web_ports = {80, 443, 8080, 8443}
+                    if remote_port in common_web_ports:
+                        # Common HTTP/HTTPS ports alone are benign; require suspicious indicators
+                        ua = str(connection_data.get('user_agent') or '').lower()
+                        suspicious_uas = [u.lower() for u in network_ind.get('suspicious_user_agents', [])]
+                        has_susp_ua = bool(ua and any(s in ua for s in suspicious_uas))
+                        has_ti = bool(connection_data.get('threat_intel_match'))
+                        is_beaconing = bool(connection_data.get('periodic_interval') or connection_data.get('beaconing'))
+                        abnormal_payload = bool(connection_data.get('abnormal_payload'))
+                        proc_name = str(connection_data.get('process_name') or '').lower()
+                        benign_browsers = {'chrome', 'chromium', 'firefox', 'brave', 'edge', 'safari', 'curl-healthcheck'}
+                        non_browser_susp = bool(
+                            proc_name
+                            and proc_name not in benign_browsers
+                            and any(k in proc_name for k in ('nc', 'ncat', 'socat', 'python', 'perl', 'ruby', 'bash', 'sh', 'powershell'))
+                        )
+                        if has_susp_ua or has_ti or is_beaconing or abnormal_payload or non_browser_susp:
+                            matched_indicators.append(f"suspicious_web_c2_port:{remote_port}")
+                            if has_susp_ua:
+                                matched_indicators.append(f"suspicious_user_agent:{ua}")
+                            if has_ti:
+                                matched_indicators.append("threat_intel_match")
+                            if is_beaconing:
+                                matched_indicators.append("periodic_beaconing")
+                            if abnormal_payload:
+                                matched_indicators.append("abnormal_payload")
+                            if non_browser_susp:
+                                matched_indicators.append(f"non_browser_process:{proc_name}")
+                            confidence += 0.55
+                    else:
+                        matched_indicators.append(f"indicator_port:{remote_port}")
+                        confidence += 0.3
             
             # Create match if indicators found
             if matched_indicators:

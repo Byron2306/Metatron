@@ -1160,3 +1160,158 @@ def integrate_with_ransomware_protection(ransomware_detector):
     """Connect deception engine with ransomware detector"""
     deception_engine.set_ransomware_detector(ransomware_detector)
     logger.info("Integrated deception engine with ransomware protection")
+
+
+# =============================================================================
+# ACTIVE ASYNC TCP DECOY LISTENERS
+# =============================================================================
+
+DEFAULT_DECOY_SERVICES: Dict[str, Dict[str, Any]] = {
+    "decoy_ssh": {"port": 22222, "banner": b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n", "mitre": "T1021.004"},
+    "decoy_rdp": {"port": 33890, "banner": bytes([3, 0, 0, 11, 6, 208, 0, 0, 18, 52, 0]), "mitre": "T1021.001"},
+    "decoy_smb": {"port": 44500, "banner": bytes([0, 0, 0, 4, 255]) + b"SMB", "mitre": "T1021.002"},
+    "decoy_http": {"port": 18080, "banner": b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.52\r\nContent-Length: 19\r\n\r\nAdmin Login Portal\n", "mitre": "T1190"},
+}
+
+class DecoyListenerManager:
+    """Lightweight non-blocking async TCP honeypot listeners emitting real alerts on contact."""
+
+    def __init__(self, bind_host: Optional[str] = None, db=None, soar_callback: Optional[Callable] = None) -> None:
+        self.bind_host = bind_host or os.environ.get("SERAPH_DECOY_BIND_HOST", "127.0.0.1")
+        self._db = db
+        self._soar_callback = soar_callback
+        self._servers: Dict[str, asyncio.AbstractServer] = {}
+        self._ports: Dict[str, int] = {}
+        self.hits: List[Dict[str, Any]] = []
+
+    def set_database(self, db) -> None:
+        self._db = db
+
+    async def _handle_connection(
+        self,
+        service_name: str,
+        spec: Dict[str, Any],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        peer = writer.get_extra_info("peername") or ("unknown", 0)
+        sock = writer.get_extra_info("sockname") or (self.bind_host, spec.get("port", 0))
+        src_ip = str(peer[0])
+        src_port = int(peer[1]) if len(peer) > 1 else 0
+        dst_port = int(sock[1]) if len(sock) > 1 else int(spec.get("port", 0))
+
+        banner = spec.get("banner") or b""
+        payload_preview = ""
+        try:
+            if banner:
+                writer.write(banner)
+                await writer.drain()
+            try:
+                data = await asyncio.wait_for(reader.read(512), timeout=0.5)
+                payload_preview = data.decode("utf-8", errors="replace").strip()[:200]
+            except asyncio.TimeoutError:
+                pass
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        hit = {
+            "service": service_name,
+            "source_ip": src_ip,
+            "source_port": src_port,
+            "dest_port": dst_port,
+            "payload_preview": payload_preview,
+            "mitre_technique": spec.get("mitre", "T1046"),
+            "timestamp": now_iso,
+        }
+        self.hits.append(hit)
+        if len(self.hits) > 500:
+            self.hits = self.hits[-500:]
+
+        try:
+            try:
+                from telemetry_pipeline import telemetry_pipeline
+            except ImportError:
+                from backend.telemetry_pipeline import telemetry_pipeline
+
+            if self._db is not None and telemetry_pipeline._db is None:
+                telemetry_pipeline.set_database(self._db)
+
+            await telemetry_pipeline.ingest_normalized_alert(
+                {
+                    "source": "deception_decoy",
+                    "title": f"Deception Decoy Contacted: {service_name} (port {dst_port})",
+                    "rule_name": f"decoy_{service_name}",
+                    "message": f"Unauthorized connection from {src_ip}:{src_port} to honeypot {service_name} on port {dst_port}",
+                    "severity": "high",
+                    "host_id": "lenovo-host",
+                    "source_ip": src_ip,
+                    "dest_ip": self.bind_host,
+                    "dest_port": dst_port,
+                    "mitre_technique": spec.get("mitre", "T1046"),
+                    "mitre_tactic": "Discovery",
+                    "timestamp": now_iso,
+                },
+                evaluate_sigma=False,
+                correlate=True,
+            )
+        except Exception as exc:
+            logger.warning("Failed to ingest decoy hit alert: %s", exc)
+
+        if self._soar_callback is not None:
+            try:
+                res = self._soar_callback(hit)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.debug("SOAR decoy callback error: %s", exc)
+
+    async def start(self, services: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, int]:
+        specs = services or DEFAULT_DECOY_SERVICES
+        started: Dict[str, int] = {}
+        for name, spec in specs.items():
+            if name in self._servers:
+                started[name] = self._ports[name]
+                continue
+            port = int(spec.get("port", 0))
+            try:
+                srv = await asyncio.start_server(
+                    lambda r, w, n=name, s=spec: self._handle_connection(n, s, r, w),
+                    host=self.bind_host,
+                    port=port,
+                )
+                actual_port = srv.sockets[0].getsockname()[1] if srv.sockets else port
+                self._servers[name] = srv
+                self._ports[name] = actual_port
+                started[name] = actual_port
+            except OSError as exc:
+                logger.warning("Decoy listener %s on %s:%s unavailable: %s", name, self.bind_host, port, exc)
+        return started
+
+    async def stop(self) -> None:
+        for srv in list(self._servers.values()):
+            srv.close()
+            try:
+                await srv.wait_closed()
+            except Exception:
+                pass
+        self._servers.clear()
+        self._ports.clear()
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "bind_host": self.bind_host,
+            "active_listeners": len(self._servers),
+            "ports": dict(self._ports),
+            "total_hits": len(self.hits),
+            "recent_hits": self.hits[-20:],
+        }
+
+
+decoy_listener_manager = DecoyListenerManager()
