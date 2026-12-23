@@ -103,13 +103,79 @@ async def setup_index_pattern(
     return result
 
 
+async def _probe_kibana(kibana_url: str):
+    """Probe Kibana /api/status. Returns (reachable, http_status, overall_level)."""
+    if not kibana_url:
+        return False, None, None
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(kibana_url.rstrip("/") + "/api/status")
+        level = None
+        try:
+            body = resp.json()
+            level = (((body or {}).get("status") or {}).get("overall") or {}).get("level")
+        except Exception:
+            level = None
+        # 401/403 still proves Kibana is up (auth required).
+        reachable = resp.status_code < 500
+        return reachable, resp.status_code, level
+    except Exception:
+        return False, None, None
+
+
+def _kibana_container_state():
+    """Best-effort Docker state of the bundled Kibana container (read-only inspect)."""
+    import subprocess
+    for name in ("seraph-kibana", "kibana"):
+        try:
+            result = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Status}}", name],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return {"name": name, "status": result.stdout.strip()}
+        except Exception:
+            continue
+    return None
+
+
 @router.get("/status")
 async def get_kibana_status(current_user: dict = Depends(get_current_user)):
-    """Get Kibana integration status"""
+    """Get Kibana integration status, including real Kibana reachability."""
+    configured = bool(kibana_dashboard_service.elasticsearch_url)
+    kibana_url = kibana_dashboard_service.kibana_url or ""
+    candidates = [kibana_url] if kibana_url and kibana_url != "Not configured" else []
+    candidates.extend(["http://seraph-kibana:5601", "http://kibana:5601"])
+    connected = False
+    http_status = None
+    level = None
+    reached_url = None
+    for candidate in dict.fromkeys(c for c in candidates if c):
+        reachable, code, lvl = await _probe_kibana(candidate)
+        if reachable:
+            connected, http_status, level, reached_url = True, code, lvl, candidate
+            break
+    container = _kibana_container_state()
+    if connected and level in ("unavailable", "critical"):
+        state = "degraded"
+    elif connected:
+        state = "connected"
+    elif container and container.get("status") in ("exited", "created", "dead", "paused"):
+        state = "stopped"
+    elif not configured:
+        state = "not_configured"
+    else:
+        state = "disconnected"
     return {
-        "configured": bool(kibana_dashboard_service.elasticsearch_url),
+        "configured": configured,
+        "connected": connected,
+        "status": state,
+        "kibana_http_status": http_status,
+        "kibana_health": level,
+        "container_status": (container or {}).get("status"),
         "elasticsearch_url": kibana_dashboard_service.elasticsearch_url or "Not configured",
-        "kibana_url": kibana_dashboard_service.kibana_url or "Not configured",
+        "kibana_url": reached_url or kibana_url or "Not configured",
         "dashboards_available": len(kibana_dashboard_service.dashboards)
     }
 

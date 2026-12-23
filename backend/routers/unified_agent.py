@@ -1074,9 +1074,25 @@ async def register_agent(
     # Check if already exists
     existing = await db.unified_agents.find_one({"agent_id": agent.agent_id})
 
+    # Authenticated re-registration (agent presents its own valid saved token, e.g. on
+    # every restart) must NOT rotate the credential: the backend only stores the digest,
+    # so a rotated token could not be recovered by an agent whose agent_auth.json is
+    # read-only, and the next restart would fail with 401. Rotation is kept for
+    # enrollment-key registration / re-enrollment only.
+    preserve_token = bool(
+        existing
+        and auth.get("type") == "authenticated"
+        and auth.get("agent_id") == agent.agent_id
+        and existing.get("auth_token_sha256")
+    )
+
     # Generate high-entropy per-agent bearer token; store only its SHA-256 digest
-    agent_token = _generate_agent_token(agent.agent_id)
-    token_digest = _agent_token_digest(agent_token)
+    if preserve_token:
+        agent_token = None
+        token_digest = existing["auth_token_sha256"]
+    else:
+        agent_token = _generate_agent_token(agent.agent_id)
+        token_digest = _agent_token_digest(agent_token)
     cfg_sha = agent.config_sha256 or _compute_config_sha256(agent.config)
     cfg_ver = agent.config_version or "v1"
     
@@ -1129,10 +1145,20 @@ async def register_agent(
         except Exception as e:
             logger.debug(f"Fabric coronation skipped on re-register: {e}")
 
+        if preserve_token:
+            # Do not return auth_token: the agent keeps using its saved credential.
+            return {
+                "status": "updated",
+                "agent_id": agent.agent_id,
+                "token_rotated": False,
+                "server_ips": list(SERVER_IPS),
+                "message": "Existing auth_token preserved; continue using the saved X-Agent-Token"
+            }
         return {
             "status": "updated",
             "agent_id": agent.agent_id,
             "auth_token": agent_token,
+            "token_rotated": True,
             "server_ips": list(SERVER_IPS),
             "message": "Store auth_token for future requests via X-Agent-Token header"
         }

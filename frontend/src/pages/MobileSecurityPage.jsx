@@ -54,7 +54,6 @@ const MobileSecurityPage = () => {
   const [appAnalyses, setAppAnalyses] = useState([]);
   const [policies, setPolicies] = useState({});
   const [loading, setLoading] = useState(true);
-  const [useDemo, setUseDemo] = useState(false);
   const [activeTab, setActiveTab] = useState('overview');
   
   const [deviceForm, setDeviceForm] = useState({
@@ -80,66 +79,6 @@ const MobileSecurityPage = () => {
     fetchData();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
-
-  const demoMobileData = {
-    stats: {
-      total_devices: 12,
-      active_threats: 4,
-      by_status: {
-        compliant: 7,
-        non_compliant: 3,
-        at_risk: 1,
-        compromised: 1,
-      },
-      by_platform: {
-        android: 8,
-        ios: 4,
-      },
-      features: {
-        app_scanning: true,
-        jailbreak_detection: true,
-        secure_network_monitoring: true,
-        container_policy: true,
-      },
-      app_analyses: 21,
-    },
-    dashboard: {
-      compliance_overview: {
-        compliant: 7,
-        non_compliant: 3,
-        at_risk: 1,
-        compromised: 1,
-      },
-      at_risk_devices: [
-        { device_id: 'demo-android-01', device_name: 'Pixel 8 Pro', platform: 'android', risk_score: 0.71, compliance_status: 'at_risk', last_seen: '2026-04-22T09:12:00Z' },
-        { device_id: 'demo-ios-02', device_name: 'iPhone 15', platform: 'ios', risk_score: 0.65, compliance_status: 'non_compliant', last_seen: '2026-04-22T08:50:00Z' }
-      ],
-      recent_threats: [
-        { threat_id: 'demo-threat-1', title: 'Sideloaded app detected', severity: 'high', device_name: 'Pixel 8 Pro', detected_at: '2026-04-22T09:08:00Z' },
-        { threat_id: 'demo-threat-2', title: 'Jailbreak indicator found', severity: 'critical', device_name: 'iPhone 15', detected_at: '2026-04-22T08:45:00Z' }
-      ]
-    },
-    devices: [
-      { device_id: 'demo-android-01', device_name: 'Pixel 8 Pro', platform: 'android', os_version: '14', model: 'Pixel 8 Pro', serial_number: 'ABC123DEFG', risk_score: 0.71, compliance_score: 72, status: 'at_risk' },
-      { device_id: 'demo-ios-02', device_name: 'iPhone 15', platform: 'ios', os_version: '17.1', model: 'iPhone 15', serial_number: 'XYZ789KLMN', risk_score: 0.65, compliance_score: 68, status: 'non_compliant' }
-    ],
-    threats: [
-      { threat_id: 'demo-threat-1', title: 'Sideloaded app detected', severity: 'high', device_name: 'Pixel 8 Pro', detected_at: '2026-04-22T09:08:00Z', is_resolved: false },
-      { threat_id: 'demo-threat-2', title: 'Jailbreak indicator found', severity: 'critical', device_name: 'iPhone 15', detected_at: '2026-04-22T08:45:00Z', is_resolved: false }
-    ],
-    appAnalyses: [
-      { analysis_id: 'demo-app-1', package_name: 'com.unofficial.mod', app_name: 'Game Plus', risk_level: 'high', platform: 'android', issues: ['sideloaded package', 'dangerous permissions'] },
-      { analysis_id: 'demo-app-2', package_name: 'com.spyware.hidden', app_name: 'Stealth Tracker', risk_level: 'critical', platform: 'ios', issues: ['location tracking', 'background access'] }
-    ],
-    policies: {
-      default: {
-        name: 'Default Security Policy',
-        require_passcode: true,
-        require_encryption: true,
-        allow_jailbreak: false,
-      }
-    }
-  };
 
   const fetchData = async () => {
     try {
@@ -174,7 +113,6 @@ const MobileSecurityPage = () => {
       }
     } catch (error) {
       console.error('Failed to fetch mobile security data:', error);
-      setUseDemo(true);
     } finally {
       setLoading(false);
     }
@@ -299,23 +237,14 @@ const MobileSecurityPage = () => {
 
   const getPlatformIcon = (platform) => platform === 'ios' ? '🍎' : '🤖';
 
-  const hasMobileData = Boolean(
-    (stats && (
-      (stats.total_devices || 0) > 0 ||
-      (stats.active_threats || 0) > 0 ||
-      (stats.app_analyses || 0) > 0
-    )) ||
-    devices.length ||
-    threats.length ||
-    appAnalyses.length
-  );
 
-  const displayStats = !hasMobileData || useDemo ? demoMobileData.stats : stats || demoMobileData.stats;
-  const displayDashboard = !hasMobileData || useDemo ? demoMobileData.dashboard : dashboard || demoMobileData.dashboard;
-  const displayDevices = !hasMobileData || useDemo ? demoMobileData.devices : devices;
-  const displayThreats = !hasMobileData || useDemo ? demoMobileData.threats : threats;
-  const displayAppAnalyses = !hasMobileData || useDemo ? demoMobileData.appAnalyses : appAnalyses;
-  const displayPolicies = !hasMobileData || useDemo ? demoMobileData.policies : policies;
+  // Live backend data only; empty responses render as 0 / empty states (no demo fallback).
+  const displayStats = stats;
+  const displayDashboard = dashboard;
+  const displayDevices = devices;
+  const displayThreats = threats;
+  const displayAppAnalyses = appAnalyses;
+  const displayPolicies = policies;
 
   if (loading) {
     return (

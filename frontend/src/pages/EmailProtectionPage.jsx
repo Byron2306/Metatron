@@ -55,7 +55,6 @@ const EmailProtectionPage = () => {
   const [trustedDomains, setTrustedDomains] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('overview');
-  const [useDemo, setUseDemo] = useState(false);
   
   // Analysis forms
   const [emailForm, setEmailForm] = useState({
@@ -78,49 +77,6 @@ const EmailProtectionPage = () => {
     fetchData();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
-
-  const demoEmailData = {
-    stats: {
-      total_assessed: 58,
-      quarantined: 7,
-      protected_executives: 3,
-      vip_users: 10,
-      blocked_senders: 12,
-      trusted_domains: 8,
-      features: {
-        spf: true,
-        dkim: true,
-        dmarc: true,
-        url_reputation: true,
-        attachment_analysis: true,
-        impersonation_protection: true,
-      }
-    },
-    quarantine: [
-      { assessment_id: 'demo-q1', sender: 'phish@secure-login.xyz', recipient: 'admin@company.com', subject: 'Urgent account verification required', received_at: '2026-04-22T10:32:00Z', risk_level: 'high' },
-      { assessment_id: 'demo-q2', sender: 'invoice@paypalsecure.com', recipient: 'finance@company.com', subject: 'Invoice overdue', received_at: '2026-04-22T09:10:00Z', risk_level: 'medium' }
-    ],
-    protectedUsers: {
-      executives: [
-        { email: 'ceo@company.com', name: 'Avery Smith', title: 'Chief Executive Officer' },
-        { email: 'cfo@company.com', name: 'Riley Jones', title: 'Chief Financial Officer' }
-      ],
-      vip_users: [
-        'itops@company.com',
-        'security@company.com',
-      ]
-    },
-    blockedSenders: [
-      'spoof@account-verify.net',
-      'alert@google-verify.ga',
-      'noreply@fakebank.com'
-    ],
-    trustedDomains: [
-      'company.com',
-      'partnercorp.com',
-      'trusted-mail.net'
-    ]
-  };
 
   const fetchData = async () => {
     try {
@@ -150,7 +106,6 @@ const EmailProtectionPage = () => {
       }
     } catch (error) {
       console.error('Failed to fetch email protection data:', error);
-      setUseDemo(true);
     } finally {
       setLoading(false);
     }
@@ -366,19 +321,13 @@ const EmailProtectionPage = () => {
     return 'bg-yellow-500/20 text-yellow-400';
   };
 
-  const hasEmailData = Boolean(
-    stats?.total_assessed ||
-    quarantine.length ||
-    (protectedUsers.executives?.length || protectedUsers.vip_users?.length) ||
-    blockedSenders.length ||
-    trustedDomains.length
-  );
 
-  const effectiveStats = !hasEmailData || useDemo ? demoEmailData.stats : stats || demoEmailData.stats;
-  const effectiveQuarantine = !hasEmailData || useDemo ? demoEmailData.quarantine : quarantine;
-  const effectiveProtectedUsers = !hasEmailData || useDemo ? demoEmailData.protectedUsers : protectedUsers;
-  const effectiveBlockedSenders = !hasEmailData || useDemo ? demoEmailData.blockedSenders : blockedSenders;
-  const effectiveTrustedDomains = !hasEmailData || useDemo ? demoEmailData.trustedDomains : trustedDomains;
+  // Live backend data only; empty responses render as 0 / empty states (no demo fallback).
+  const effectiveStats = stats;
+  const effectiveQuarantine = quarantine;
+  const effectiveProtectedUsers = protectedUsers || {};
+  const effectiveBlockedSenders = blockedSenders;
+  const effectiveTrustedDomains = trustedDomains;
 
   if (loading) {
     return (

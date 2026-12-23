@@ -117,6 +117,17 @@ const KibanaDashboardsPage = () => {
   const { token } = useAuth();
   const [dashboards, setDashboards] = useState([]);
   const [status, setStatus] = useState(null);
+  // Truthful Kibana state from /api/kibana/status (live probe), not merely "configured".
+  const kibanaConnected = Boolean(status?.connected) && status?.status !== 'degraded';
+  const kibanaStatusLabel = !status
+    ? 'Kibana Status Unknown'
+    : status.connected
+      ? (status.status === 'degraded' ? 'Kibana Degraded' : 'Kibana Connected')
+      : status.status === 'stopped'
+        ? 'Kibana Stopped'
+        : status.status === 'not_configured' && !status.configured
+          ? 'Kibana Not Configured'
+          : 'Kibana Disconnected';
   const [loading, setLoading] = useState(true);
   const [selectedDashboard, setSelectedDashboard] = useState(null);
   const [liveData, setLiveData] = useState(null);
@@ -308,13 +319,13 @@ const KibanaDashboardsPage = () => {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-6">
               <div className="flex items-center gap-2">
-                {status?.configured ? (
+                {kibanaConnected ? (
                   <CheckCircle className="w-5 h-5 text-green-400" />
                 ) : (
                   <XCircle className="w-5 h-5 text-red-400" />
                 )}
-                <span className="text-slate-300">
-                  {status?.configured ? 'Kibana Connected' : 'Kibana Not Configured'}
+                <span className="text-slate-300" data-testid="kibana-connection-status">
+                  {kibanaStatusLabel}
                 </span>
               </div>
               <div className="text-slate-500 text-sm">
@@ -324,7 +335,7 @@ const KibanaDashboardsPage = () => {
             <Button 
               onClick={setupIndexPattern} 
               className="bg-pink-600 hover:bg-pink-700"
-              disabled={!status?.configured}
+              disabled={!kibanaConnected}
             >
               <Database className="w-4 h-4 mr-2" />
               Setup Index Pattern

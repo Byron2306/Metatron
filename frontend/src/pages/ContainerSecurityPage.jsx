@@ -60,6 +60,7 @@ const ContainerSecurityPage = () => {
   const [runtimeStatus, setRuntimeStatus] = useState(null);
   const [integrationStatus, setIntegrationStatus] = useState({});
   const [integrationBusy, setIntegrationBusy] = useState(false);
+  const [dockerContainers, setDockerContainers] = useState(null);
 
   const headers = { Authorization: `Bearer ${token}` };
 
@@ -69,6 +70,7 @@ const ContainerSecurityPage = () => {
     fetchScanHistory();
     fetchRuntimeStatus();
     fetchIntegrationStatus();
+    fetchDockerContainers();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -87,6 +89,16 @@ const ContainerSecurityPage = () => {
       setContainers(res.data.containers || []);
     } catch (err) {
       console.error('Failed to fetch containers');
+    }
+  };
+
+  // Live Docker inventory from the backend integration-container registry
+  // (/api/containers/integrations reports every SERAPH container with its real state).
+  const fetchDockerContainers = async () => {
+    try {
+      const res = await axios.get(API + '/containers/integrations', { headers });
+      setDockerContainers(Array.isArray(res.data?.containers) ? res.data.containers : []);
+    } catch (err) {
     }
   };
 
@@ -223,6 +235,23 @@ const ContainerSecurityPage = () => {
     }
   };
 
+  // Prefer the security-assessed list from /api/containers; if it is empty or failed,
+  // fall back to the live Docker inventory so the running count reflects reality.
+  const dockerRunningContainers = (dockerContainers || [])
+    .filter((c) => c.running)
+    .map((c) => ({
+      container_id: c.name,
+      name: c.name,
+      image: c.image || c.role || '',
+      status: c.status,
+      health: c.health,
+      security_score: null,
+      is_privileged: false,
+      from_inventory: true,
+    }));
+  const visibleContainers = containers.length > 0 ? containers : dockerRunningContainers;
+  const containerDataLoaded = containers.length > 0 || dockerContainers !== null;
+
   return (
     <div className="space-y-6" data-testid="container-security-page">
       <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -267,7 +296,7 @@ const ContainerSecurityPage = () => {
             </div>
             <div>
               <p className="sophia-terminal-label text-sm">Running Containers</p>
-              <p className="sophia-terminal-value text-2xl font-bold text-white">{containers.length}</p>
+              <p className="sophia-terminal-value text-2xl font-bold text-white">{containerDataLoaded ? visibleContainers.length : '—'}</p>
             </div>
           </div>
         </motion.div>
@@ -509,9 +538,9 @@ const ContainerSecurityPage = () => {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {containers.length > 0 ? (
+          {visibleContainers.length > 0 ? (
             <div className="space-y-2">
-              {containers.map((container) => (
+              {visibleContainers.map((container) => (
                 <div key={container.container_id} 
                   className="flex items-center justify-between p-4 bg-slate-800/50 rounded-lg border border-slate-700">
                   <div className="flex items-center gap-4">
@@ -525,17 +554,21 @@ const ContainerSecurityPage = () => {
                   </div>
                   <div className="flex items-center gap-4">
                     <div className="text-right">
-                      <p className="text-sm text-slate-400">Security Score</p>
+                      <p className="text-sm text-slate-400">{container.from_inventory ? 'State' : 'Security Score'}</p>
                       <p className={`font-bold ${container.security_score >= 80 ? 'text-green-400' : container.security_score >= 50 ? 'text-amber-400' : 'text-red-400'}`}>
-                        {container.security_score}/100
+                        {container.security_score === null || container.security_score === undefined
+                          ? (container.status || 'running') + (container.health ? ' (' + container.health + ')' : '')
+                          : container.security_score + '/100'}
                       </p>
                     </div>
                     {container.is_privileged && (
                       <Badge variant="destructive">Privileged</Badge>
                     )}
+                    {!container.from_inventory && (
                     <Button size="sm" variant="outline" onClick={() => handleCheckContainer(container.container_id)}>
                       <Eye className="w-4 h-4" />
                     </Button>
+                    )}
                   </div>
                 </div>
               ))}

@@ -63,7 +63,11 @@ const SettingsPage = () => {
       });
       if (response.ok) {
         const data = await response.json();
-        setElasticStatus(data);
+        // Backend reports {connected: bool, status?: 'connected'|'not_configured'|'disconnected', message}
+        const normalizedStatus = data.status || (data.connected ? 'connected' : (data.source ? 'disconnected' : 'not_configured'));
+        setElasticStatus({ ...data, status: normalizedStatus });
+      } else {
+        setElasticStatus({ connected: false, status: 'error', message: 'HTTP ' + response.status });
       }
     } catch (err) {
       setElasticStatus({ status: 'error', message: err.message });
@@ -329,7 +333,13 @@ const SettingsPage = () => {
                   {elasticStatus.status === 'connected' ? <Check className="w-3 h-3" /> : 
                    elasticStatus.status === 'not_configured' ? <AlertCircle className="w-3 h-3" /> :
                    <X className="w-3 h-3" />}
-                  {elasticStatus.status}
+                  {elasticStatus.status === 'connected'
+                    ? 'Connected' + (elasticStatus.version ? ' (v' + elasticStatus.version + ')' : '')
+                    : elasticStatus.status === 'not_configured'
+                      ? 'Not configured'
+                      : elasticStatus.status === 'disconnected'
+                        ? 'Disconnected'
+                        : (elasticStatus.message || elasticStatus.status)}
                 </div>
               )}
               <button
