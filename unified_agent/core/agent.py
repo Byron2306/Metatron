@@ -14634,6 +14634,77 @@ def compute_agent_config_sha256(config: Optional[Dict[str, Any]]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _agent_auth_file_candidates() -> List[Path]:
+    """Locations where the persisted agent_auth.json may live (first existing wins)."""
+    candidates: List[Path] = []
+    override = os.environ.get("SERAPH_AGENT_AUTH_FILE", "").strip()
+    if override:
+        candidates.append(Path(override))
+    # unified_agent/agent_auth.json (loaded by the :5000 web UI bridge at startup)
+    candidates.append(Path(__file__).resolve().parent.parent / "agent_auth.json")
+    candidates.append(INSTALL_DIR / "agent_auth.json")
+    return candidates
+
+
+def persist_agent_auth_token(agent_id: str, auth_token: str) -> bool:
+    """Persist a rotated agent token back to agent_auth.json atomically with mode 0600.
+
+    Best-effort: if the file/directory is read-only (e.g. a read-only bind mount),
+    log a warning and return False without raising. Never logs the token itself.
+    """
+    if not auth_token:
+        return False
+    candidates = _agent_auth_file_candidates()
+    target = next((c for c in candidates if c.exists()), candidates[0])
+    tmp_path = None
+    try:
+        data: Dict[str, Any] = {}
+        if target.exists():
+            try:
+                with open(target, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data["agent_id"] = agent_id or data.get("agent_id", "")
+        data["auth_token"] = auth_token
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        tmp_path = None
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        logger.info("Persisted rotated agent auth token to %s", target)
+        return True
+    except OSError as exc:
+        logger.warning(
+            "Could not persist rotated agent auth token to %s (%s); "
+            "the token is kept in memory only. If agent_auth.json is read-only, "
+            "ensure the backend preserves tokens on authenticated re-registration.",
+            target,
+            exc.__class__.__name__,
+        )
+        return False
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Unexpected error persisting agent auth token: %s", exc.__class__.__name__)
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 class UnifiedAgent:
     """
     Metatron/Seraph Unified Security Agent v2.0
@@ -14860,9 +14931,17 @@ class UnifiedAgent:
                 data = response.json()
                 
                 # Save auth token for future requests
-                if 'auth_token' in data:
-                    self.config.auth_token = data['auth_token']
+                new_token = data.get('auth_token')
+                if new_token:
+                    previous_token = getattr(self.config, 'auth_token', '') or ''
+                    self.config.auth_token = new_token
                     logger.info("Received auth token from server")
+                    if new_token != previous_token:
+                        # Backend rotated the credential: persist it so the next
+                        # restart re-registers with the token the backend expects.
+                        persist_agent_auth_token(self.config.agent_id, new_token)
+                elif data.get('token_rotated') is False:
+                    logger.info("Server preserved existing agent auth token")
                 
                 # Save server IPs to whitelist
                 if 'server_ips' in data:

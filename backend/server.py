@@ -136,7 +136,7 @@ except Exception as e:
     logger.warning(f"SOAR router disabled due to import error: {e}")
 from routers.honey_tokens import router as honey_tokens_router
 from routers.zero_trust import router as zero_trust_router
-# from routers.ml_prediction import router as ml_router  # Disabled due to numpy import issue
+from routers.ml_prediction import router as ml_router
 from routers.sandbox import router as sandbox_router
 from routers.browser_isolation import router as browser_isolation_router
 from routers.kibana import router as kibana_router
@@ -234,7 +234,7 @@ if soar_router is not None:
     app.include_router(soar_router, prefix="/api")
 app.include_router(honey_tokens_router, prefix="/api")
 app.include_router(zero_trust_router, prefix="/api")
-# app.include_router(ml_router, prefix="/api")  # Disabled due to numpy import issue
+app.include_router(ml_router, prefix="/api")
 app.include_router(sandbox_router, prefix="/api")
 app.include_router(browser_isolation_router, prefix="/api")
 app.include_router(kibana_router, prefix="/api")

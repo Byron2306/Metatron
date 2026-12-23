@@ -249,6 +249,11 @@ const CSPMPage = () => {
     return 'text-red-400';
   };
 
+  // With zero configured cloud providers there is nothing to score: show N/A / Not configured
+  // instead of a misleading 100% / Grade A.
+  const providerList = Array.isArray(providers) ? providers : (providers?.providers || []);
+  const cspmNotConfigured = providerList.length === 0;
+
   const getGradeColor = (grade) => {
     const colors = {
       'A+': 'bg-green-500', 'A': 'bg-green-500', 'A-': 'bg-green-400',
@@ -369,12 +374,15 @@ const CSPMPage = () => {
                 <div className="flex items-center justify-between">
                   <div>
                     <p className="text-gray-400 text-sm">Security Score</p>
-                    <p className={`text-4xl font-bold ${getScoreColor(posture?.overall_score || 0)}`}>
-                      {posture?.overall_score?.toFixed(0) || 0}%
+                    <p className={`text-4xl font-bold ${cspmNotConfigured ? 'text-gray-400' : getScoreColor(posture?.overall_score || 0)}`}>
+                      {cspmNotConfigured ? 'N/A' : (posture?.overall_score?.toFixed(0) || 0) + '%'}
                     </p>
+                    {cspmNotConfigured && (
+                      <p className="text-xs text-gray-500 mt-1">Not configured</p>
+                    )}
                   </div>
-                  <div className={`w-16 h-16 rounded-full flex items-center justify-center ${getGradeColor(posture?.grade)}`}>
-                    <span className="text-2xl font-bold text-white">{posture?.grade || 'N/A'}</span>
+                  <div className={`w-16 h-16 rounded-full flex items-center justify-center ${cspmNotConfigured ? 'bg-gray-600' : getGradeColor(posture?.grade)}`}>
+                    <span className={`font-bold text-white ${cspmNotConfigured ? 'text-base' : 'text-2xl'}`}>{cspmNotConfigured ? 'N/A' : (posture?.grade || 'N/A')}</span>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 mt-2">
@@ -385,7 +393,7 @@ const CSPMPage = () => {
                   ) : (
                     <Activity className="w-4 h-4 text-gray-400" />
                   )}
-                  <span className="text-xs text-gray-400 capitalize">{posture?.trend || 'stable'}</span>
+                  <span className="text-xs text-gray-400 capitalize">{cspmNotConfigured ? 'Not configured' : (posture?.trend || 'stable')}</span>
                 </div>
               </CardContent>
             </Card>
@@ -517,7 +525,7 @@ const CSPMPage = () => {
             <CardContent>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 {['CIS', 'NIST', 'SOC2', 'PCI_DSS'].map(framework => {
-                  const score = dashboard?.compliance_summary?.[framework] || 0;
+                  const score = cspmNotConfigured ? null : (dashboard?.compliance_summary?.[framework] ?? 0);
                   return (
                     <div
                       key={framework}
@@ -529,12 +537,12 @@ const CSPMPage = () => {
                     >
                       <p className="text-gray-400 text-sm">{framework.replace('_', '-')}</p>
                       <p className={`text-2xl font-bold ${getScoreColor(score)}`}>
-                        {score.toFixed(0)}%
+                        {score === null ? 'N/A' : score.toFixed(0) + '%'}
                       </p>
                       <div className="h-1 bg-gray-700 rounded-full mt-2 overflow-hidden">
                         <div
                           className={`h-full ${score >= 80 ? 'bg-green-500' : score >= 60 ? 'bg-yellow-500' : 'bg-red-500'}`}
-                          style={{ width: `${score}%` }}
+                          style={{ width: (score === null ? 0 : score) + '%' }}
                         />
                       </div>
                     </div>

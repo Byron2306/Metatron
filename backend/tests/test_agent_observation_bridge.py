@@ -5,6 +5,36 @@ from observation_db_helpers import Database
 from backend.services.observation_fabric import ObservationStore
 
 
+# Q117B: heartbeats must carry a per-agent authenticated credential and an HMAC signature.
+_OBS_TEST_TOKEN = "observation-bridge-test-token-not-a-secret"
+
+
+class _SignedHeartbeatRequest:
+    def __init__(self, headers, body):
+        self.headers = {k.lower(): v for k, v in headers.items()}
+        self._body = body
+
+    async def body(self):
+        return self._body
+
+
+def _signed_heartbeat(unified_agent, agent_id, heartbeat):
+    import json
+    import secrets
+    from datetime import datetime, timezone
+
+    payload = heartbeat.model_dump() if hasattr(heartbeat, "model_dump") else heartbeat.dict()
+    body = json.dumps(payload, default=str).encode("utf-8")
+    ts = str(int(datetime.now(timezone.utc).timestamp()))
+    nonce = secrets.token_hex(16)
+    sig = unified_agent._sign_agent_heartbeat_payload(agent_id, ts, nonce, body, _OBS_TEST_TOKEN)
+    request = _SignedHeartbeatRequest(
+        {"x-agent-timestamp": ts, "x-agent-nonce": nonce, "x-agent-signature": sig}, body
+    )
+    auth = {"type": "authenticated", "agent_id": agent_id, "token": _OBS_TEST_TOKEN, "ip": "127.0.0.1"}
+    return request, auth
+
+
 def endpoint_evidence(**changes):
     doc = {
         "schema": "seraph.endpoint.evidence.v1",
@@ -136,8 +166,7 @@ async def test_unified_agent_heartbeat_endpoint_change_claims_canonical_observat
     result = await unified_agent.agent_heartbeat(
         "agent-001",
         heartbeat,
-        request=None,
-        auth={"type": "test", "ip": "127.0.0.1", "agent_id": "agent-001"},
+        *_signed_heartbeat(unified_agent, "agent-001", heartbeat),
     )
 
     assert result["status"] == "ok"
@@ -275,8 +304,7 @@ async def test_unified_agent_heartbeat_endpoint_change_projects_promoted_observa
     await unified_agent.agent_heartbeat(
         "agent-001",
         heartbeat,
-        request=None,
-        auth={"type": "test", "ip": "127.0.0.1", "agent_id": "agent-001"},
+        *_signed_heartbeat(unified_agent, "agent-001", heartbeat),
     )
 
     obs = await db.canonical_observations.find_one({"witness": "unified_agent"})
@@ -340,8 +368,7 @@ async def test_unified_agent_repeat_endpoint_material_does_not_duplicate_world_e
     await unified_agent.agent_heartbeat(
         "agent-001",
         heartbeat,
-        request=None,
-        auth={"type": "test", "ip": "127.0.0.1", "agent_id": "agent-001"},
+        *_signed_heartbeat(unified_agent, "agent-001", heartbeat),
     )
 
     await db.unified_agents.update_one(
@@ -356,8 +383,7 @@ async def test_unified_agent_repeat_endpoint_material_does_not_duplicate_world_e
     await unified_agent.agent_heartbeat(
         "agent-001",
         heartbeat,
-        request=None,
-        auth={"type": "test", "ip": "127.0.0.1", "agent_id": "agent-001"},
+        *_signed_heartbeat(unified_agent, "agent-001", heartbeat),
     )
 
     assert await db.agent_endpoint_evidence.count_documents({}) == 2

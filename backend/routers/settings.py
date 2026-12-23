@@ -1,6 +1,7 @@
 """
 Settings Router - Notification and Integration Configuration
 """
+import os
 from fastapi import APIRouter, HTTPException, Depends
 from datetime import datetime, timezone
 from typing import Optional
@@ -193,6 +194,23 @@ async def test_notifications(channel: str, current_user: dict = Depends(get_curr
     
     raise HTTPException(status_code=400, detail=f"Unknown channel: {channel}")
 
+async def _probe_elasticsearch(es_url: str, api_key: Optional[str] = None) -> Optional[dict]:
+    """Return Elasticsearch root info if reachable, else None (never raises)."""
+    if not es_url:
+        return None
+    try:
+        import httpx
+        headers = {"Authorization": f"ApiKey {api_key}"} if api_key else {}
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(es_url.rstrip("/") + "/", headers=headers)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.debug("Elasticsearch probe failed for %s: %s", es_url, exc.__class__.__name__)
+    return None
+
+
 # Elasticsearch Settings
 @router.get("/elasticsearch/status")
 async def get_elasticsearch_status(current_user: dict = Depends(get_current_user)):
@@ -200,28 +218,50 @@ async def get_elasticsearch_status(current_user: dict = Depends(get_current_user
     db = get_db()
     settings = await db.notification_settings.find_one({}, {"_id": 0}) or {}
     
-    es_url = settings.get("elasticsearch_url")
+    es_url = (settings.get("elasticsearch_url") or "").strip()
     es_enabled = settings.get("elasticsearch_enabled", False)
-    
+    source = "settings"
+
     if not es_url or not es_enabled:
-        return {"connected": False, "message": "Elasticsearch not configured"}
-    
-    try:
-        from elasticsearch import AsyncElasticsearch
-        es_client = AsyncElasticsearch(
-            [es_url],
-            api_key=settings.get("elasticsearch_api_key")
-        )
-        info = await es_client.info()
-        await es_client.close()
+        # No explicit notification-settings entry: fall back to the deployment's live
+        # Elasticsearch (env ELASTICSEARCH_URL, else the bundled seraph-elasticsearch /
+        # elasticsearch service on the compose network) and report its real health.
+        candidates = []
+        env_url = (os.environ.get("ELASTICSEARCH_URL") or "").strip()
+        if env_url:
+            candidates.append(env_url)
+        candidates.extend(["http://seraph-elasticsearch:9200", "http://elasticsearch:9200"])
+        for candidate in dict.fromkeys(candidates):
+            info = await _probe_elasticsearch(candidate)
+            if info is not None:
+                return {
+                    "connected": True,
+                    "status": "connected",
+                    "source": "environment" if candidate == env_url else "deployment",
+                    "elasticsearch_url": candidate,
+                    "cluster_name": info.get("cluster_name"),
+                    "version": (info.get("version") or {}).get("number"),
+                    "message": f"Elasticsearch reachable at {candidate}",
+                }
+        return {
+            "connected": False,
+            "status": "not_configured",
+            "message": "Elasticsearch not configured",
+        }
+
+    info = await _probe_elasticsearch(es_url, api_key=settings.get("elasticsearch_api_key"))
+    if info is not None:
         return {
             "connected": True,
+            "status": "connected",
+            "source": source,
+            "elasticsearch_url": es_url,
             "cluster_name": info.get("cluster_name"),
-            "version": info.get("version", {}).get("number")
+            "version": (info.get("version") or {}).get("number"),
+            "message": "Elasticsearch connected",
         }
-    except Exception as e:
-        logger.error(f"Elasticsearch connection error: {str(e)}")
-        return {"connected": False, "error": str(e)}
+    logger.error("Elasticsearch connection error for configured URL")
+    return {"connected": False, "status": "disconnected", "source": source, "message": "Elasticsearch unreachable"}
 
 @router.post("/elasticsearch/setup-kibana")
 async def setup_kibana_index_pattern(current_user: dict = Depends(check_permission("write"))):

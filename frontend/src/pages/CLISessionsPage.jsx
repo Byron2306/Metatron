@@ -51,7 +51,7 @@ const CLISessionsPage = () => {
       // Fetch session summaries from all hosts
       const [sessionsRes, hitsRes] = await Promise.all([
         axios.get(`${API}/cli/sessions/all?limit=50`, { headers }).catch(() => ({ data: { summaries: [] } })),
-        axios.get(`${API}/deception/hits?limit=20`, { headers }).catch(() => ({ data: { hits: [] } }))
+        axios.get(`${API}/deception-hits/hits?limit=20`, { headers }).catch(() => ({ data: { hits: [] } }))
       ]);
 
       setSessions(sessionsRes.data.summaries || []);

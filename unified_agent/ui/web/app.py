@@ -779,9 +779,9 @@ class WebAgentBridge:
             "error": "Backend server URL not configured",
         }
 
-        if server_url and REQUESTS_AVAILABLE:
+        if server_url and _requests is not None:
             try:
-                drift_resp = requests.get(f"{server_url}/api/unified/agents/drift", timeout=1.5)
+                drift_resp = _requests.get(f"{server_url}/api/unified/agents/drift", timeout=1.5)
                 if drift_resp.status_code == 200:
                     payload = drift_resp.json()
                     my_ids = {
@@ -814,7 +814,7 @@ class WebAgentBridge:
                 pass
 
             try:
-                c_resp = requests.get(f"{server_url}/api/containers/integrations/summary", timeout=1.5)
+                c_resp = _requests.get(f"{server_url}/api/containers/integrations/summary", timeout=1.5)
                 if c_resp.status_code == 200:
                     c_data = c_resp.json()
                     integration_containers = {

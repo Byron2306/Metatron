@@ -34,7 +34,8 @@ const QuarantinePage = () => {
   const [selectedEntry, setSelectedEntry] = useState(null);
   const [filter, setFilter] = useState({ status: '', threat_type: '' });
   const [actionLoading, setActionLoading] = useState(null);
-  const [showDemo, setShowDemo] = useState(true);
+  // Demo data is opt-in only; empty live quarantine shows 0 entries truthfully.
+  const [showDemo, setShowDemo] = useState(false);
 
   const demoEntries = [
     {
@@ -136,7 +137,7 @@ const QuarantinePage = () => {
   useEffect(() => {
     fetchData();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter]);
+  }, [filter, showDemo]);
 
   const handleRestore = async (entryId) => {
     if (!window.confirm('Are you sure you want to restore this file? It may be infected.')) {

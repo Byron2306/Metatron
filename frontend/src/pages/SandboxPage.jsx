@@ -35,123 +35,6 @@ const SandboxPage = () => {
   const [selectedAnalysis, setSelectedAnalysis] = useState(null);
   const [urlInput, setUrlInput] = useState('');
 
-  const demoSandboxData = {
-    stats: {
-      total_analyses: 14,
-      queue_length: 1,
-      running: 1,
-      vm_pool_size: 3,
-      signatures_available: 128,
-      by_verdict: {
-        malicious: 6,
-        suspicious: 3,
-        clean: 4,
-        unknown: 1,
-      },
-      by_sample_type: {
-        pe: 7,
-        url: 4,
-        pdf: 2,
-        script: 1,
-      },
-    },
-    analyses: [
-      {
-        analysis_id: 'demo_sbx_001',
-        sample_name: 'invoice_viewer.exe',
-        sample_hash: '4f7f8b4e32d41d8a0a1d6f9d9be501fc2f5f2e86d3b8a41cf8a4f6aa9f1010aa',
-        status: 'completed',
-        verdict: 'malicious',
-        score: 92,
-        sample_type: 'pe',
-      },
-      {
-        analysis_id: 'demo_sbx_002',
-        sample_name: 'hxxp://secure-update-check.example',
-        sample_hash: 'url',
-        status: 'running',
-        verdict: 'unknown',
-        score: 0,
-        sample_type: 'url',
-      },
-    ],
-    queue: {
-      queue_length: 1,
-      running: 1,
-      max_concurrent: 2,
-      vm_pool: ['vm-win10-a', 'vm-win11-b', 'vm-ubuntu-c'],
-      queued_ids: ['demo_sbx_003'],
-    },
-    analysisDetails: {
-      demo_sbx_001: {
-        analysis_id: 'demo_sbx_001',
-        sample_name: 'invoice_viewer.exe',
-        sample_hash: '4f7f8b4e32d41d8a0a1d6f9d9be501fc2f5f2e86d3b8a41cf8a4f6aa9f1010aa',
-        sample_type: 'pe',
-        status: 'completed',
-        verdict: 'malicious',
-        score: 92,
-        vm_name: 'vm-win10-a',
-        duration_seconds: 143,
-        signatures_matched: [
-          {
-            name: 'Credential Harvester',
-            severity: 'critical',
-            description: 'Observed browser credential scraping and staged exfiltration behavior.',
-          },
-          {
-            name: 'Persistence via Run Key',
-            severity: 'high',
-            description: 'Sample attempted to create a HKCU Run key for relaunch on login.',
-          },
-        ],
-        process_activity: [
-          {
-            process_name: 'invoice_viewer.exe',
-            pid: 3148,
-            command_line: 'C:\\Users\\analyst\\Downloads\\invoice_viewer.exe --silent',
-            is_suspicious: true,
-            suspicion_reason: 'Spawned hidden PowerShell child process',
-          },
-          {
-            process_name: 'powershell.exe',
-            pid: 3221,
-            command_line: 'powershell -nop -w hidden -enc ...',
-            is_suspicious: true,
-            suspicion_reason: 'Encoded command execution',
-          },
-        ],
-        network_activity: [
-          { dest_ip: '185.193.88.12', dest_port: 443, protocol: 'tcp', data_size: 18422 },
-          { dest_ip: '45.67.221.9', dest_port: 8080, protocol: 'tcp', data_size: 9120 },
-        ],
-      },
-      demo_sbx_002: {
-        analysis_id: 'demo_sbx_002',
-        sample_name: 'hxxp://secure-update-check.example',
-        sample_hash: 'url',
-        sample_type: 'url',
-        status: 'running',
-        verdict: 'unknown',
-        score: 0,
-        vm_name: 'vm-ubuntu-c',
-        duration_seconds: 38,
-        signatures_matched: [],
-        process_activity: [
-          {
-            process_name: 'chromium',
-            pid: 4412,
-            command_line: '/usr/bin/chromium --headless secure-update-check.example',
-            is_suspicious: false,
-          },
-        ],
-        network_activity: [
-          { dest_ip: '104.21.32.55', dest_port: 443, protocol: 'tcp', data_size: 2048 },
-        ],
-      },
-    },
-  };
-
   useEffect(() => {
     fetchData();
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -246,17 +129,11 @@ const SandboxPage = () => {
     return colors[verdict] || colors.unknown;
   };
 
-  const hasSandboxData = Boolean(
-    stats?.total_analyses ||
-    stats?.running ||
-    analyses.length ||
-    queue?.queue_length
-  );
-
-  const effectiveStats = hasSandboxData ? stats : demoSandboxData.stats;
-  const effectiveAnalyses = hasSandboxData ? analyses : demoSandboxData.analyses;
-  const effectiveQueue = hasSandboxData ? queue : demoSandboxData.queue;
-  const effectiveSelectedAnalysis = selectedAnalysis || (!hasSandboxData ? demoSandboxData.analysisDetails[effectiveAnalyses[0]?.analysis_id] : null);
+  // Render live backend data truthfully, including empty (0 records) states.
+  const effectiveStats = stats;
+  const effectiveAnalyses = analyses;
+  const effectiveQueue = queue;
+  const effectiveSelectedAnalysis = selectedAnalysis;
 
   if (loading) {
     return (
@@ -401,11 +278,7 @@ const SandboxPage = () => {
                     key={analysis.analysis_id}
                     className="flex items-center justify-between p-4 bg-slate-800/50 rounded-lg cursor-pointer hover:bg-slate-800"
                     onClick={() => {
-                      if (hasSandboxData) {
-                        fetchAnalysisDetails(analysis.analysis_id);
-                      } else {
-                        setSelectedAnalysis(demoSandboxData.analysisDetails[analysis.analysis_id] || null);
-                      }
+                      fetchAnalysisDetails(analysis.analysis_id);
                       setActiveTab('details');
                     }}
                   >
