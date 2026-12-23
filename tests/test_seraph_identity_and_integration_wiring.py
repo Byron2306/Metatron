@@ -145,8 +145,10 @@ def identity_env(monkeypatch, tmp_path):
 
     db = _DB(users=[{"email": "a@x", "role": "admin"}, {"email": "b@x", "role": "viewer"}])
     monkeypatch.setattr(identity, "get_db", lambda: db)
+    from routers import dependencies as deps
     app = FastAPI()
     app.include_router(identity.router)
+    app.dependency_overrides[deps.get_current_user] = lambda: {"id": "test-admin", "email": "admin@local", "role": "admin"}
     return SimpleNamespace(client=TestClient(app), db=db, mod=identity)
 
 
@@ -385,7 +387,7 @@ def test_es_returns_400_when_nothing_reachable(es_env):
 # ===========================================================================
 
 def test_yara_rules_compile_cleanly():
-    rules_dir = REPO_ROOT / "yara_rules"
+    rules_dir = (REPO_ROOT / "yara_rules") if (REPO_ROOT / "yara_rules").is_dir() else (REPO_ROOT / "backend" / "yara_rules")
     yarac = shutil.which("yarac")
     yara_bin = shutil.which("yara")
     files = sorted(rules_dir.glob("*.yar"))
@@ -403,7 +405,8 @@ def test_yara_rules_compile_cleanly():
 
 
 def test_network_threats_m3_referenced():
-    text = (REPO_ROOT / "yara_rules" / "network_threats.yar").read_text()
+    _ydir = (REPO_ROOT / "yara_rules") if (REPO_ROOT / "yara_rules").is_dir() else (REPO_ROOT / "backend" / "yara_rules")
+    text = (_ydir / "network_threats.yar").read_text()
     assert "$m1 or $m2 or $m3" in text
 
 
@@ -685,8 +688,10 @@ def test_deception_events_mark_decoy_interactions():
 
     engine = deception.deception_engine
     _run(engine.record_decoy_interaction(ip="192.0.2.10", decoy_type="honey_credentials", decoy_id="unit-test-decoy"))
+    from routers import dependencies as deps
     app = FastAPI()
     app.include_router(deception.router, prefix="/api/v1")
+    app.dependency_overrides[deps.get_current_user] = lambda: {"id": "test-admin", "email": "admin@local", "role": "admin"}
     c = TestClient(app)
     events = c.get("/api/v1/deception/events?limit=100").json()["events"]
     hits = [e for e in events if e["ip"] == "192.0.2.10"]

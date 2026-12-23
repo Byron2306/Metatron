@@ -42,11 +42,11 @@ from cspm_engine import (
 from cspm_aws_scanner import AWSScanner
 from cspm_azure_scanner import AzureScanner
 from cspm_gcp_scanner import GCPScanner
-from .dependencies import get_db, get_current_user
+from .dependencies import get_db, get_current_user, check_permission
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/cspm", tags=["CSPM"])
+router = APIRouter(prefix="/api/v1/cspm", tags=["CSPM"], dependencies=[Depends(get_current_user)])
 
 
 def _normalize_framework(framework: str) -> Optional[ComplianceFramework]:
@@ -718,7 +718,7 @@ def _provider_summary(provider: CloudProvider, creds: CloudCredentials) -> Dict[
 # ENDPOINTS
 # =============================================================================
 
-@router.post("/providers", summary="Configure a cloud provider")
+@router.post("/providers", summary="Configure a cloud provider", dependencies=[Depends(check_permission("write"))])
 async def configure_provider(config: ProviderConfig) -> Dict[str, Any]:
     """
     Configure credentials for a cloud provider.
@@ -776,7 +776,7 @@ async def list_providers() -> List[Dict[str, Any]]:
     return [_provider_summary(provider, creds) for provider, creds in _configured_providers.items()]
 
 
-@router.delete("/providers/{provider}", summary="Remove provider configuration")
+@router.delete("/providers/{provider}", summary="Remove provider configuration", dependencies=[Depends(check_permission("write"))])
 async def remove_provider(provider: CloudProvider) -> Dict[str, str]:
     """Remove a cloud provider configuration"""
     await _load_providers_from_db()
@@ -793,7 +793,7 @@ async def remove_provider(provider: CloudProvider) -> Dict[str, str]:
     raise HTTPException(status_code=404, detail="Provider not configured")
 
 
-@router.post("/scan", summary="Start a CSPM scan")
+@router.post("/scan", summary="Start a CSPM scan", dependencies=[Depends(check_permission("write"))])
 async def start_scan(
     request: ScanRequest,
     background_tasks: BackgroundTasks,
@@ -1101,7 +1101,7 @@ async def get_finding(finding_id: str) -> Dict[str, Any]:
     raise HTTPException(status_code=404, detail="Finding not found")
 
 
-@router.put("/findings/{finding_id}/status", summary="Update finding status")
+@router.put("/findings/{finding_id}/status", summary="Update finding status", dependencies=[Depends(check_permission("write"))])
 async def update_finding_status(
     finding_id: str,
     update: FindingStatusUpdate
@@ -1302,7 +1302,7 @@ async def list_checks(
     return checks
 
 
-@router.put("/checks/{check_id}", summary="Toggle security check")
+@router.put("/checks/{check_id}", summary="Toggle security check", dependencies=[Depends(check_permission("write"))])
 async def toggle_check(check_id: str, toggle: CheckToggle) -> Dict[str, Any]:
     """Enable or disable a security check"""
     engine = get_cspm_engine()
@@ -1490,7 +1490,7 @@ async def get_stats() -> Dict[str, Any]:
     }
 
 
-@router.post("/demo-seed", summary="Seed demo CSPM findings/resources")
+@router.post("/demo-seed", summary="Seed demo CSPM findings/resources", dependencies=[Depends(check_permission("write"))])
 async def seed_demo_cspm_data(count: int = Query(12, ge=1, le=200)) -> Dict[str, Any]:
     """Populate synthetic CSPM data for UI validation when real cloud credentials are unavailable."""
     engine = get_cspm_engine()

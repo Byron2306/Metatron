@@ -1,10 +1,12 @@
+import io
 """
 Browser Extension API Router
 Handles communication with the Seraph AI Browser Defender extension
 """
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Request, Depends
+from .dependencies import get_current_user, check_permission
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
@@ -15,7 +17,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/extension", tags=["Browser Extension"])
+router = APIRouter(prefix="/extension", tags=["Browser Extension"], dependencies=[Depends(get_current_user)])
 
 # Known malicious domains (in production, this would be a database)
 MALICIOUS_DOMAINS = {
@@ -169,7 +171,9 @@ def _extension_candidates() -> list[Path]:
 
 
 def _extension_source_dirs() -> list[Path]:
+    repo_root = Path(__file__).resolve().parent.parent.parent
     return [
+        repo_root / "frontend/public/downloads/seraph-extension",
         Path("/app/frontend/public/downloads/seraph-extension"),
         Path("/app/backend/frontend/public/downloads/seraph-extension"),
         Path("/workspace/frontend/public/downloads/seraph-extension"),
@@ -177,33 +181,35 @@ def _extension_source_dirs() -> list[Path]:
     ]
 
 
-def _build_zip_if_needed(zip_path: Path) -> bool:
-    if zip_path.exists():
-        return True
-
-    src_dir = next((d for d in _extension_source_dirs() if d.exists() and d.is_dir()), None)
-    if src_dir is None:
-        return False
-
-    zip_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for file_path in src_dir.rglob("*"):
+def _build_zip_bytes(src_dir: Path) -> io.BytesIO:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for file_path in sorted(src_dir.rglob("*")):
             if file_path.is_file():
                 archive.write(file_path, file_path.relative_to(src_dir))
-
-    return zip_path.exists()
+    buf.seek(0)
+    return buf
 
 
 @router.get("/download")
 async def download_extension():
-    """Download the browser extension zip file"""
+    """Download the browser extension zip file (streams in-memory on read-only mounts)."""
     for candidate in _extension_candidates():
-        if candidate.exists() or _build_zip_if_needed(candidate):
+        if candidate.exists():
             return FileResponse(
                 path=str(candidate),
                 filename="seraph-extension.zip",
                 media_type="application/zip",
             )
+
+    src_dir = next((d for d in _extension_source_dirs() if d.exists() and d.is_dir()), None)
+    if src_dir is not None:
+        buf = _build_zip_bytes(src_dir)
+        return StreamingResponse(
+            buf,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="seraph-extension.zip"'},
+        )
 
     raise HTTPException(
         status_code=404,
@@ -211,14 +217,14 @@ async def download_extension():
     )
 
 
-@router.post("/add-malicious-domain")
+@router.post("/add-malicious-domain", dependencies=[Depends(check_permission("write"))])
 async def add_malicious_domain(domain: str, reason: str):
     """Add a domain to the malicious list (admin only)"""
     MALICIOUS_DOMAINS[domain.lower().strip()] = reason
     return {"status": "added", "domain": domain}
 
 
-@router.delete("/remove-malicious-domain")
+@router.delete("/remove-malicious-domain", dependencies=[Depends(check_permission("write"))])
 async def remove_malicious_domain(domain: str):
     """Remove a domain from the malicious list (admin only)"""
     domain = domain.lower().strip()

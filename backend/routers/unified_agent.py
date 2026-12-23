@@ -1589,7 +1589,7 @@ def classify_agent_drift(agent: Dict[str, Any], now: datetime, stale_seconds: in
 
 
 @router.get("/agents/drift")
-async def get_agents_config_drift():
+async def get_agents_config_drift(current_user: dict = Depends(get_current_user)):
     """Wazuh-style fleet configuration drift summary with truthful five-state classification (Q119)."""
     agents = await db.unified_agents.find({}, {"_id": 0, "auth_token_sha256": 0}).to_list(1000)
     stale_seconds = _drift_stale_seconds()

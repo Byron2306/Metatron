@@ -35,11 +35,11 @@ from attack_path_analysis import (
     AttackPath,
     BlastRadiusResult,
 )
-from .dependencies import check_permission, get_db
+from .dependencies import check_permission, get_db, get_current_user
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/attack-paths", tags=["Attack Path Analysis"])
+router = APIRouter(prefix="/api/v1/attack-paths", tags=["Attack Path Analysis"], dependencies=[Depends(get_current_user)])
 
 _CROWN_JEWELS_COLLECTION = "attack_path_crown_jewels"
 

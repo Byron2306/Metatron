@@ -190,7 +190,7 @@ async def get_optional_current_user(
 # ============ ROLE-BASED ACCESS CONTROL ============
 
 ROLES = {
-    "admin": ["read", "write", "delete", "manage_users", "manage_honeypots", "export_reports"],
+    "admin": ["admin", "read", "write", "delete", "manage_users", "manage_honeypots", "export_reports"],
     "analyst": ["read", "write", "export_reports"],
     "viewer": ["read"],
 }
@@ -199,7 +199,7 @@ ROLES = {
 def _open_rbac_enabled() -> bool:
     if _is_production_security_mode():
         return False
-    return os.environ.get("SERAPH_OPEN_RBAC", "true").strip().lower() in {"1", "true", "yes", "on"}
+    return os.environ.get("SERAPH_OPEN_RBAC", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def has_permission(user: Optional[dict], permission: str) -> bool:

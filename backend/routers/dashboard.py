@@ -8,6 +8,8 @@ from typing import List, Dict
 import uuid
 
 from .dependencies import (
+    get_current_user,
+    check_permission,
     DashboardStats, ThreatResponse, AlertResponse, get_current_user, get_db
 )
 
@@ -271,7 +273,7 @@ async def get_threat_timeline(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/seed")
-async def seed_data():
+async def seed_data(current_user: dict = Depends(check_permission("write"))):
     """Seed initial demo data"""
     from datetime import timedelta
     db = get_db()

@@ -174,7 +174,7 @@ async def _transition_incident_status(
     )
     return bool(getattr(result, "modified_count", 0))
 
-router = APIRouter(prefix="/api/v1/identity", tags=["Identity Protection"])
+router = APIRouter(prefix="/api/v1/identity", tags=["Identity Protection"], dependencies=[Depends(get_current_user)])
 
 
 class IdentityScanRequest(BaseModel):
@@ -575,7 +575,7 @@ async def get_identity_alerts(limit: int = Query(100, ge=1, le=500)) -> Dict[str
     }
 
 
-@router.post("/scan")
+@router.post("/scan", dependencies=[Depends(check_permission("write"))])
 async def run_identity_scan(request: Optional[IdentityScanRequest] = None) -> Dict[str, Any]:
     # The identity engine is event-driven; additionally perform a lightweight local
     # baseline so operators see tangible scan output even without AD telemetry.

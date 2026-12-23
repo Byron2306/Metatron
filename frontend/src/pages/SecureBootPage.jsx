@@ -164,9 +164,8 @@ const SecureBootPage = () => {
       
     } catch (error) {
       console.error('Failed to fetch secure boot data:', error);
-      setDemoMode(true);
-      toast.warning('Secure Boot API unavailable — showing demo data');
-      loadDemoData();
+      const detail = error?.response?.data?.detail || error?.message || 'Secure Boot API unavailable';
+      toast.error(`Secure Boot telemetry unavailable: ${detail}`);
     } finally {
       setLoading(false);
     }
@@ -242,22 +241,9 @@ const SecureBootPage = () => {
       await fetchData();
     } catch (error) {
       console.error('Scan failed:', error);
-      // Demo scan result
-      setScanResult({
-        scan_id: 'scan-' + Date.now(),
-        status: 'completed',
-        started_at: new Date().toISOString(),
-        completed_at: new Date().toISOString(),
-        total_components: 12,
-        verified_components: 11,
-        suspicious_components: 1,
-        threats_detected: [],
-        recommendations: [
-          'Update Intel ME Firmware to version 16.1.30',
-          'Enable Memory Integrity in Windows Security'
-        ]
-      });
-      toast.success('Scan complete (demo)');
+      const detail = error?.response?.data?.detail || error?.message || 'Firmware security scan failed';
+      setScanResult(null);
+      toast.error(`Scan failed: ${detail}`);
     } finally {
       setScanning(false);
     }

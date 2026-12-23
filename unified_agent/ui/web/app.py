@@ -13,6 +13,8 @@ import sys
 import json
 import time
 import uuid
+import hmac
+import secrets
 import socket
 import shutil
 import platform
@@ -3958,32 +3960,111 @@ class WebAgentBridge:
 # Flask Application
 # ============================================================================
 
+def _resolve_ui_cors_origins() -> List[str]:
+    """Resolve explicit allowed CORS origins for the local agent UI (never wildcard)."""
+    default_origins = (
+        "http://127.0.0.1:5000,http://localhost:5000,"
+        "http://127.0.0.1:3000,http://localhost:3000"
+    )
+    raw = os.environ.get("SERAPH_UI_CORS_ORIGINS", default_origins)
+    origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+    return origins or ["http://127.0.0.1:5000", "http://localhost:5000"]
+
+
+def _resolve_ui_token() -> str:
+    """Resolve or generate a CSPRNG token for :5000 UI API authentication.
+
+    Never falls back to a hardcoded default password and never embeds the token in HTML/JS.
+    """
+    configured = os.environ.get("SERAPH_UI_TOKEN", "").strip()
+    if configured:
+        return configured
+
+    token = secrets.token_urlsafe(32)
+    state_dir = os.environ.get("SERAPH_STATE_DIR", "").strip()
+    token_dir = Path(state_dir) if state_dir else Path(tempfile.gettempdir()) / "seraph-ui"
+    try:
+        token_dir.mkdir(parents=True, exist_ok=True)
+        token_file = token_dir / "ui_token"
+        fd = os.open(str(token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        os.chmod(token_file, 0o600)
+        logger.info("SERAPH_UI_TOKEN not set; wrote ephemeral 0600 UI token to %s", token_file)
+    except Exception as exc:
+        logger.warning("SERAPH_UI_TOKEN not set; using in-memory ephemeral UI token (%s)", exc)
+    return token
+
+
 def create_app() -> Flask:
     """Create and configure the Flask app."""
     template_dir = Path(__file__).resolve().parent / "templates"
     app = Flask(__name__, template_folder=str(template_dir))
+    ui_token = _resolve_ui_token()
+    app.config["SERAPH_UI_TOKEN"] = ui_token
+    allowed_origins = _resolve_ui_cors_origins()
     CORS(
         app,
-        resources={r"/api/*": {"origins": "*"}},
-        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
+        resources={r"/api/*": {"origins": allowed_origins}},
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Seraph-UI-Token"],
         expose_headers=["Content-Type"],
     )
 
+    @app.before_request
+    def _require_ui_auth():
+        if request.method == "OPTIONS":
+            return None
+        path = request.path or "/"
+        # Only minimal health probe, root HTML shell, and static assets are public.
+        if path in ("/", "/api/health") or path.startswith("/static/"):
+            return None
+        # /enroll redirects unless SERAPH_LOCAL_ENROLL_ENABLED=true; when enabled, require auth.
+        if path == "/enroll" and os.environ.get("SERAPH_LOCAL_ENROLL_ENABLED", "false").lower() != "true":
+            return None
+        if not path.startswith("/api/") and path != "/enroll":
+            return None
+
+        provided = ""
+        auth_header = request.headers.get("Authorization", "").strip()
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+        if not provided:
+            provided = request.headers.get("X-Seraph-UI-Token", "").strip()
+        if not provided:
+            provided = (request.cookies.get("seraph_ui_token") or "").strip()
+
+        expected = app.config.get("SERAPH_UI_TOKEN", "")
+        if not provided or not expected or not hmac.compare_digest(provided, expected):
+            return jsonify({
+                "error": "Authentication required",
+                "detail": "Provide a valid Authorization: Bearer <token> or X-Seraph-UI-Token header.",
+            }), 401
+        return None
+
     @app.after_request
     def _set_response_security_headers(resp):
-        # Keep dashboard dependencies loadable on both :3000 and :5000 surfaces.
+        # Tightened CSP: no unsafe-eval, frame-ancestors 'none'.
         csp = (
             "default-src 'self' data: blob: https:; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; "
+            "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' https://fonts.gstatic.com data:; "
             "img-src 'self' data: blob: https:; "
-            "connect-src 'self' http: https: ws: wss:;"
+            "connect-src 'self' http: https: ws: wss:; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "object-src 'none';"
         )
-        resp.headers.setdefault("Content-Security-Policy", csp)
-        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-        resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        resp.headers["Content-Security-Policy"] = csp
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
         return resp
+
+    @app.route("/api/health")
+    def api_health():
+        """Minimal unauthenticated liveness probe."""
+        return jsonify({"status": "ok", "service": "seraph-unified-agent-ui"})
 
     # Single global agent bridge
     bridge = WebAgentBridge()
@@ -4889,7 +4970,12 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="Seraph AI - Web Dashboard")
     parser.add_argument("--port", type=int, default=5000, help="Port to run dashboard on")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Host to bind to")
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=os.environ.get("SERAPH_UI_HOST", "127.0.0.1"),
+        help="Host to bind to (defaults to SERAPH_UI_HOST or 127.0.0.1)",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable Flask debug mode")
     args = parser.parse_args()
 

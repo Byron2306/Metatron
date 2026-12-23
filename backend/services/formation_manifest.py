@@ -3,6 +3,7 @@ import hashlib
 import base64
 import json
 import os
+from pathlib import Path
 from typing import Dict, Any, Optional
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -32,13 +33,21 @@ class FormationManifestService:
         Loads and verifies the foundational Phase VI manifest from disk.
         This is the primary appraisal gate (Sight of Varda).
         """
-        manifest_path = "backend/config/formation_manifest.signed.json"
-        
+        _service_dir = Path(__file__).resolve().parent
+        _candidates = [
+            _service_dir.parent / "config" / "formation_manifest.signed.json",
+            _service_dir.parent.parent / "backend" / "config" / "formation_manifest.signed.json",
+            Path.cwd() / "config" / "formation_manifest.signed.json",
+            Path.cwd() / "backend" / "config" / "formation_manifest.signed.json",
+            Path("/app/backend/config/formation_manifest.signed.json"),
+        ]
+        manifest_path = str(_candidates[0])
+
         try:
-            if not os.path.exists(manifest_path):
-                alt_path = os.path.join(os.getcwd(), manifest_path)
-                if os.path.exists(alt_path):
-                    manifest_path = alt_path
+            for cand in _candidates:
+                if cand.exists():
+                    manifest_path = str(cand)
+                    break
 
             with open(manifest_path, "r") as f:
                 envelope = json.load(f)

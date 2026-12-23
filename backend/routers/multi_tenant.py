@@ -117,7 +117,7 @@ async def get_tenant_stats(
 
 
 @router.get("/tiers")
-async def get_available_tiers():
+async def get_available_tiers(current_user: dict = Depends(get_current_user)):
     """Get available tenant tiers and their quotas"""
     return {
         tier.value: {
