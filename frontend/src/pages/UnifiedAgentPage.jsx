@@ -7,6 +7,7 @@ import { Input } from "../components/ui/input";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
 import SeraphPageHeader from '../components/SeraphPageHeader';
+import AgentDriftPanel from '../components/AgentDriftPanel';
 import {
   Cpu,
   Shield,
@@ -493,6 +494,9 @@ export default function UnifiedAgentPage() {
           </TabsTrigger>
           <TabsTrigger value="monitors" className="data-[state=active]:bg-orange-500/20">
             <Activity className="w-4 h-4 mr-2" /> Monitors
+          </TabsTrigger>
+          <TabsTrigger value="drift" className="data-[state=active]:bg-emerald-500/20">
+            <ShieldCheck className="w-4 h-4 mr-2" /> Config Drift (Q119)
           </TabsTrigger>
         </TabsList>
 
@@ -1684,6 +1688,10 @@ python core/agent.py --server ${API_URL || window.location.origin}`}
               </CardContent>
             </Card>
           </div>
+        </TabsContent>
+        {/* Q119 Five-State Config Drift & Q117B Signed Heartbeats Tab */}
+        <TabsContent value="drift">
+          <AgentDriftPanel />
         </TabsContent>
       </Tabs>
 

@@ -309,6 +309,12 @@ app.include_router(advanced_router, prefix="/api")
 from routers.unified_agent import router as unified_agent_router
 app.include_router(unified_agent_router, prefix="/api")
 
+try:
+    from routers.qualification import router as qualification_router
+    app.include_router(qualification_router, prefix="/api")
+except Exception as _q_err:
+    logger.warning(f"Qualification posture router unavailable: {_q_err}")
+
 # ============ EMAIL PROTECTION ============
 from routers.email_protection import router as email_protection_router
 app.include_router(email_protection_router, prefix="/api")

@@ -707,7 +707,137 @@ class WebAgentBridge:
             except Exception:
                 pass
 
+        posture = self.get_posture_telemetry()
+        status["heartbeat_auth"] = posture["heartbeat_auth"]
+        status["config_measurement"] = posture["config_measurement"]
+        status["drift"] = posture["drift"]
+        status["phase1_4_capabilities"] = posture["phase1_4_capabilities"]
+        status["integration_containers"] = posture["integration_containers"]
+
         return status
+
+    def get_posture_telemetry(self) -> dict:
+        '''Return Q117B heartbeat signing, Q119 five-state drift, Phase 1-4 capabilities,
+        and compact integration container health without ever exposing raw tokens or secrets.'''
+        stale_threshold = int(os.environ.get("SERAPH_DRIFT_STALE_SECONDS", "300") or "300")
+
+        if self.monolithic_agent is not None and hasattr(self.monolithic_agent, "get_q117b_q119_telemetry"):
+            try:
+                base = self.monolithic_agent.get_q117b_q119_telemetry(stale_threshold_seconds=stale_threshold)
+            except Exception:
+                base = {}
+        else:
+            base = {}
+
+        token_configured = bool(getattr(self.agent.config, "auth_token", None))
+        server_url = (getattr(self.agent.config, "server_url", None) or "").rstrip("/")
+        sync_mode = "connected" if (self.agent.registered and server_url) else "local-only"
+
+        heartbeat_auth = base.get("heartbeat_auth") or {
+            "mode": "HMAC-SHA256 (Q117B)",
+            "signing_active": token_configured,
+            "token_configured": token_configured,
+            "last_heartbeat": None,
+            "last_attempt": None,
+            "last_http_status": None,
+            "last_error": None,
+            "sync_mode": sync_mode,
+        }
+        heartbeat_auth.pop("auth_token", None)
+        heartbeat_auth.pop("token", None)
+        heartbeat_auth.pop("secret", None)
+
+        config_measurement = base.get("config_measurement") or {
+            "config_version": getattr(self.agent.config, "config_version", None),
+            "config_sha256": None,
+            "config_sha256_short": None,
+            "expected_config_sha256": None,
+        }
+
+        drift = base.get("drift") or {
+            "drift_state": "NEVER_REPORTED",
+            "reason": "no_heartbeat_accepted_yet",
+            "heartbeat_age_seconds": None,
+            "stale_threshold_seconds": stale_threshold,
+            "source": "agent_local",
+        }
+
+        phase1_4_capabilities = base.get("phase1_4_capabilities") or {
+            "signed_heartbeats_q117b": True,
+            "five_state_drift_q119": True,
+            "config_measurement": bool(config_measurement.get("config_sha256")),
+            "zeek_safe_log_parsing": True,
+            "policy_telemetry_ready": True,
+        }
+
+        integration_containers = {
+            "available": False,
+            "docker_available": False,
+            "summary": None,
+            "crash_loop_containers": [],
+            "safety_locked_containers": [],
+            "error": "Backend server URL not configured",
+        }
+
+        if server_url and REQUESTS_AVAILABLE:
+            try:
+                drift_resp = requests.get(f"{server_url}/api/unified/agents/drift", timeout=1.5)
+                if drift_resp.status_code == 200:
+                    payload = drift_resp.json()
+                    my_ids = {
+                        str(getattr(self.agent.config, "agent_id", "")),
+                        str(getattr(getattr(self.monolithic_agent, "config", None), "agent_id", "")),
+                    }
+                    matched = None
+                    for row in payload.get("agents", []):
+                        if str(row.get("agent_id", "")) in my_ids:
+                            matched = row
+                            break
+                    if matched is not None:
+                        drift = {
+                            "drift_state": matched.get("drift_state", "UNKNOWN"),
+                            "reason": matched.get("reason", ""),
+                            "heartbeat_age_seconds": matched.get("heartbeat_age_seconds"),
+                            "stale_threshold_seconds": payload.get("stale_threshold_seconds", stale_threshold),
+                            "source": "backend_q119",
+                        }
+                        if matched.get("expected_config_sha256"):
+                            config_measurement["expected_config_sha256"] = matched.get("expected_config_sha256")
+                        if matched.get("config_sha256") and not config_measurement.get("config_sha256"):
+                            config_measurement["config_sha256"] = matched.get("config_sha256")
+                            config_measurement["config_sha256_short"] = str(matched.get("config_sha256"))[:12]
+                        if matched.get("config_version") and not config_measurement.get("config_version"):
+                            config_measurement["config_version"] = matched.get("config_version")
+                        if matched.get("last_heartbeat") and not heartbeat_auth.get("last_heartbeat"):
+                            heartbeat_auth["last_heartbeat"] = matched.get("last_heartbeat")
+            except Exception:
+                pass
+
+            try:
+                c_resp = requests.get(f"{server_url}/api/containers/integrations/summary", timeout=1.5)
+                if c_resp.status_code == 200:
+                    c_data = c_resp.json()
+                    integration_containers = {
+                        "available": True,
+                        "docker_available": bool(c_data.get("docker_available", False)),
+                        "docker_unavailable_reason": c_data.get("docker_unavailable_reason"),
+                        "summary": c_data.get("summary"),
+                        "crash_loop_containers": c_data.get("crash_loop_containers", []),
+                        "safety_locked_containers": c_data.get("safety_locked_containers", []),
+                        "checked_at": c_data.get("checked_at"),
+                    }
+                else:
+                    integration_containers["error"] = f"HTTP {c_resp.status_code}"
+            except Exception as exc:
+                integration_containers["error"] = str(exc)
+
+        return {
+            "heartbeat_auth": heartbeat_auth,
+            "config_measurement": config_measurement,
+            "drift": drift,
+            "phase1_4_capabilities": phase1_4_capabilities,
+            "integration_containers": integration_containers,
+        }
 
     def get_monolithic_status(self) -> dict:
         """Get status directly from monolithic UnifiedAgent core."""
@@ -4077,6 +4207,10 @@ def create_app() -> Flask:
     @app.route("/api/status")
     def api_status():
         return jsonify(bridge.get_system_status())
+
+    @app.route("/api/agent/posture")
+    def api_agent_posture():
+        return jsonify(bridge.get_posture_telemetry())
 
     @app.route("/api/monolithic/status")
     def api_monolithic_status():
