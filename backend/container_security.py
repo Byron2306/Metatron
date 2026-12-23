@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from enum import Enum
 import hashlib
+from urllib.parse import urlparse
 from collections import defaultdict
 from runtime_paths import ensure_data_dir
 
@@ -973,6 +974,38 @@ class FalcoIntegration:
         logger.info("Falco not available - using built-in runtime detection")
         return False
     
+    @staticmethod
+    def alerts_file_readable(path: Optional[Path] = None) -> bool:
+        target = Path(path) if path is not None else FALCO_ALERTS_PATH
+        try:
+            return target.is_file() and os.access(target, os.R_OK)
+        except Exception:
+            return False
+
+    def read_alerts_from_file(self, limit: int = 5000, path: Optional[Path] = None) -> List[Dict[str, Any]]:
+        """Read-only tail of falco_alerts.json (no Falco process, no BPF)."""
+        target = Path(path) if path is not None else FALCO_ALERTS_PATH
+        alerts: List[Dict[str, Any]] = []
+        if not self.alerts_file_readable(target):
+            return alerts
+        try:
+            with open(target, "r", encoding="utf-8", errors="ignore") as fh:
+                lines = fh.readlines()
+        except Exception as exc:
+            logger.debug(f"Falco alerts file read failed: {exc}")
+            return alerts
+        for line in lines[-max(1, int(limit)):]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(item, dict):
+                alerts.append(item)
+        return alerts
+
     def set_database(self, db):
         self._db = db
     
@@ -1111,11 +1144,20 @@ class FalcoIntegration:
         return attempts
     
     def get_alerts(self, limit: int = 50, priority: Optional[str] = None) -> List[Dict]:
-        """Get recent Falco alerts"""
+        """Get recent Falco alerts (in-memory monitor first, else read-only file tail)."""
         alerts = self.alerts[-limit:]
         if priority:
             alerts = [a for a in alerts if a.priority == priority]
-        return [asdict(a) for a in alerts]
+        result = [asdict(a) for a in alerts]
+        if not result and not priority:
+            result = self.read_alerts_from_file(limit=max(limit, 1))[-limit:]
+        return result
+
+    def count_alerts(self) -> int:
+        """Total Falco alerts: in-memory if the monitor ingested any, else from the file."""
+        if self.alerts:
+            return len(self.alerts)
+        return len(self.read_alerts_from_file(limit=100000))
     
     def get_escape_attempts(self, limit: int = 50) -> List[Dict]:
         """Get recent escape attempts"""
@@ -1608,8 +1650,11 @@ class EnhancedContainerSecurityManager:
         self.signing_verifier = ImageSigningVerifier()
         self.k8s_security = KubernetesSecurity()
         
-        # Start Falco monitoring
-        if config.falco_enabled:
+        # Read-only Falco alert ingestion: tail the shared falco_alerts.json written by
+        # the seraph-falco container. This never starts Falco or loads BPF/kernel modules
+        # in the backend, so it is safe when FALCO_ENABLED=false (which only gates the
+        # backend actively running a Falco sensor).
+        if config.falco_enabled or self.falco.alerts_file_readable():
             self.falco.start_monitoring()
         
         self._initialized = True
@@ -1628,12 +1673,47 @@ class EnhancedContainerSecurityManager:
             return False
 
     @staticmethod
-    def _trivy_server_reachable(host: str = "127.0.0.1", port: int = 4954) -> bool:
-        try:
-            with socket.create_connection((host, port), timeout=2):
-                return True
-        except Exception:
-            return False
+    def _trivy_server_candidates() -> List[tuple]:
+        """Candidate Trivy server endpoints.
+
+        Inside the backend container Trivy runs as the separate 'seraph-trivy'
+        service on the compose network, so 127.0.0.1 only works with host networking.
+        """
+        candidates: List[tuple] = []
+        for env_name in ("TRIVY_SERVER_URL", "TRIVY_URL"):
+            raw = (os.environ.get(env_name) or "").strip()
+            if raw:
+                parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+                if parsed.hostname:
+                    candidates.append((parsed.scheme or "http", parsed.hostname, parsed.port or 4954))
+        for host in ("127.0.0.1", "seraph-trivy", "trivy"):
+            candidates.append(("http", host, 4954))
+        return list(dict.fromkeys(candidates))
+
+    @classmethod
+    def _trivy_server_reachable(cls, host: Optional[str] = None, port: int = 4954) -> bool:
+        """True when a Trivy server answers /healthz (HTTP 200) on any candidate endpoint."""
+        import urllib.request
+        import urllib.error
+
+        candidates = [("http", host, port)] if host else cls._trivy_server_candidates()
+        for scheme, h, prt in candidates:
+            try:
+                req = urllib.request.Request(f"{scheme}://{h}:{prt}/healthz", method="GET")
+                with urllib.request.urlopen(req, timeout=2) as resp:
+                    if 200 <= int(resp.status) < 300:
+                        return True
+            except urllib.error.HTTPError as exc:
+                # Server answered but without /healthz: fall back to a TCP check.
+                if exc.code < 500:
+                    return True
+            except Exception:
+                try:
+                    with socket.create_connection((h, prt), timeout=1.5):
+                        return True
+                except Exception:
+                    continue
+        return False
     
     @classmethod
     def set_database(cls, db):
@@ -1812,7 +1892,9 @@ class EnhancedContainerSecurityManager:
 
         if self._db is not None and events:
             try:
-                await self._db.container_runtime_events.insert_many(events)
+                # insert_many mutates its input dicts by adding MongoDB "_id" (ObjectId),
+                # which is not JSON serializable; insert copies so the response stays clean.
+                await self._db.container_runtime_events.insert_many([dict(e) for e in events])
             except Exception as exc:
                 logger.debug(f"Failed to persist docker posture events: {exc}")
 
@@ -1894,3 +1976,31 @@ class EnhancedContainerSecurityManager:
 
 # Global instance
 container_security = EnhancedContainerSecurityManager()
+
+
+def count_suricata_alerts(eve_path: Optional[str] = None, max_lines: int = 200000) -> Dict[str, Any]:
+    """Count alert events in Suricata's eve.json (read-only)."""
+    candidates = [eve_path] if eve_path else [
+        os.environ.get("SURICATA_EVE_PATH") or "",
+        "/var/log/suricata/eve.json",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        try:
+            if not path.is_file():
+                continue
+            count = 0
+            lines = 0
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    lines += 1
+                    if lines > max_lines:
+                        break
+                    if '"event_type":"alert"' in line or '"event_type": "alert"' in line:
+                        count += 1
+            return {"available": True, "path": str(path), "alert_count": count}
+        except Exception as exc:
+            logger.debug(f"Suricata eve.json read failed for {path}: {exc}")
+    return {"available": False, "path": None, "alert_count": 0}

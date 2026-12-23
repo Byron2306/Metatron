@@ -353,19 +353,60 @@ async def seal_preboot_state(
         raise HTTPException(status_code=500, detail=f"Preboot sealing failed: {str(e)}")
 
 
+def _presence_base_urls() -> list:
+    import os
+    urls = []
+    env_url = (os.environ.get("PRESENCE_URL") or os.environ.get("SERAPH_PRESENCE_URL") or "").strip()
+    if env_url:
+        urls.append(env_url.rstrip("/"))
+    urls.extend(["http://seraph-presence:7070", "http://presence:7070", "http://127.0.0.1:7070"])
+    return list(dict.fromkeys(urls))
+
+
+async def _probe_presence_service() -> Dict[str, Any]:
+    """Probe the standalone seraph-presence service /api/health (read-only)."""
+    import httpx
+    errors = {}
+    for base in _presence_base_urls():
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(base + "/api/health")
+            if resp.status_code == 200:
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = {"raw": resp.text[:500]}
+                return {"reachable": True, "service": "seraph-presence", "url": base, "health": body}
+            errors[base] = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            errors[base] = exc.__class__.__name__
+    return {"reachable": False, "service": "seraph-presence", "url": None, "errors": errors}
+
+
+
 @router.get("/presence/health")
 async def get_presence_health(
     current_user: dict = Depends(get_current_user),
 ):
-    """Return health from the standalone presence FastAPI service module."""
-    if not presence_health:
-        raise HTTPException(status_code=501, detail="Presence service not available")
+    """Return health from the standalone seraph-presence service.
 
-    try:
-        result = await presence_health()
-        return {"success": True, "health": result}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Presence health failed: {str(e)}")
+    Probes the live presence container over HTTP first; falls back to the in-process
+    presence module when importable. Reports an honest unreachable status instead of 501.
+    """
+    probe = await _probe_presence_service()
+    if probe.get("reachable"):
+        return {"success": True, "source": "presence_service", "service": "seraph-presence",
+                "url": probe.get("url"), "health": probe.get("health")}
+
+    if presence_health:
+        try:
+            result = await presence_health()
+            return {"success": True, "source": "in_process_module", "health": result}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Presence health failed: {str(e)}")
+
+    return {"success": False, "source": "presence_service", "service": "seraph-presence",
+            "status": "unreachable", "health": None, "errors": probe.get("errors", {})}
 
 
 @router.get("/presence/grounding")
@@ -395,15 +436,22 @@ async def ground_presence_query(
 async def get_presence_server_health(
     current_user: dict = Depends(get_current_user),
 ):
-    """Return health from the presence server orchestration module."""
-    if not ollama_health:
-        raise HTTPException(status_code=501, detail="Presence server not available")
-
-    try:
-        health = ollama_health()
-        return {"success": True, "server_health": health}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Presence server health failed: {str(e)}")
+    """Return health of the presence server (seraph-presence), with its Ollama dependency nested."""
+    probe = await _probe_presence_service()
+    dependency = None
+    if ollama_health:
+        try:
+            dependency = ollama_health()
+        except Exception as e:
+            dependency = {"status": "error", "error": str(e)}
+    if probe.get("reachable"):
+        return {"success": True, "service": "seraph-presence", "url": probe.get("url"),
+                "server_health": probe.get("health"), "ollama_dependency": dependency}
+    if not presence_health and not ollama_health:
+        raise HTTPException(status_code=503, detail="Presence server unreachable")
+    return {"success": False, "service": "seraph-presence", "status": "unreachable",
+            "server_health": {"status": "unreachable", "errors": probe.get("errors", {})},
+            "ollama_dependency": dependency}
 
 
 @router.post("/presence/fallback")

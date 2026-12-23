@@ -99,6 +99,8 @@ const IdentityProtectionPage = () => {
   const [alerts, setAlerts] = useState([]);
   const [kerberosEvents, setKerberosEvents] = useState([]);
   const [ldapEvents, setLdapEvents] = useState([]);
+  const [loadError, setLoadError] = useState(null);
+  const [lastScanResult, setLastScanResult] = useState(null);
   const [selectedThreat, setSelectedThreat] = useState(null);
   const [viewMode, setViewMode] = useState('overview'); // overview, kerberos, ldap, alerts
   const [stats, setStats] = useState({
@@ -123,104 +125,19 @@ const IdentityProtectionPage = () => {
       setThreats(threatsRes.data.threats || []);
       setAlerts(alertsRes.data.alerts || []);
       setStats(statsRes.data || {});
-      
+      setLoadError(null);
     } catch (error) {
       console.error('Failed to fetch identity protection data:', error);
-      loadDemoData();
+      // Live-only: never substitute demo data when the backend is unavailable.
+      setLoadError('Failed to load live identity data from the backend.');
+      setThreats([]);
+      setAlerts([]);
+      setKerberosEvents([]);
+      setLdapEvents([]);
     } finally {
       setLoading(false);
     }
   }, [getAuthHeaders]);
-
-  // Load demo data
-  const loadDemoData = () => {
-    setThreats([
-      {
-        id: 'threat-1',
-        type: 'kerberoasting',
-        severity: 'high',
-        source_user: 'svc_backup',
-        target: 'Multiple SPNs',
-        timestamp: '2026-03-06T14:32:00Z',
-        mitre: 'T1558.003',
-        status: 'active',
-        details: 'Unusual volume of TGS requests for service accounts'
-      },
-      {
-        id: 'threat-2',
-        type: 'golden_ticket',
-        severity: 'critical',
-        source_user: 'unknown',
-        target: 'DC-PRIMARY',
-        timestamp: '2026-03-06T12:15:00Z',
-        mitre: 'T1558.001',
-        status: 'contained',
-        details: 'Forged TGT detected with anomalous lifetime'
-      },
-      {
-        id: 'threat-3',
-        type: 'dcsync',
-        severity: 'critical',
-        source_user: 'admin_compromised',
-        target: 'Domain Controller',
-        timestamp: '2026-03-06T10:45:00Z',
-        mitre: 'T1003.006',
-        status: 'blocked',
-        details: 'Replication request from non-DC machine'
-      },
-      {
-        id: 'threat-4',
-        type: 'pass_the_hash',
-        severity: 'high',
-        source_user: 'WS-DEV-03$',
-        target: 'SRV-FILE-01',
-        timestamp: '2026-03-06T09:30:00Z',
-        mitre: 'T1550.002',
-        status: 'investigating',
-        details: 'NTLM authentication without preceding interactive logon'
-      },
-      {
-        id: 'threat-5',
-        type: 'password_spraying',
-        severity: 'medium',
-        source_user: 'External IP',
-        target: '50+ accounts',
-        timestamp: '2026-03-06T08:00:00Z',
-        mitre: 'T1110.003',
-        status: 'blocked',
-        details: 'Low-and-slow password attempts across many accounts'
-      }
-    ]);
-    
-    setKerberosEvents([
-      { id: 1, event_id: 4769, user: 'svc_backup', target_spn: 'MSSQLSvc/sql01.corp.local', encryption: 'RC4_HMAC', anomaly: true, timestamp: '2026-03-06T14:32:00Z' },
-      { id: 2, event_id: 4769, user: 'svc_backup', target_spn: 'HTTP/web01.corp.local', encryption: 'RC4_HMAC', anomaly: true, timestamp: '2026-03-06T14:31:55Z' },
-      { id: 3, event_id: 4768, user: 'admin_user', target_spn: 'krbtgt/CORP.LOCAL', encryption: 'AES256', anomaly: false, timestamp: '2026-03-06T14:30:00Z' },
-      { id: 4, event_id: 4771, user: 'test_account', target_spn: '-', encryption: '-', anomaly: true, timestamp: '2026-03-06T14:28:00Z' }
-    ]);
-    
-    setLdapEvents([
-      { id: 1, type: 'reconnaissance', query: '(&(objectClass=user)(adminCount=1))', source: '192.168.1.50', risk: 'high', timestamp: '2026-03-06T14:20:00Z' },
-      { id: 2, type: 'enumeration', query: '(servicePrincipalName=*)', source: '192.168.1.50', risk: 'medium', timestamp: '2026-03-06T14:18:00Z' },
-      { id: 3, type: 'normal', query: '(sAMAccountName=john.doe)', source: '192.168.1.10', risk: 'low', timestamp: '2026-03-06T14:15:00Z' }
-    ]);
-    
-    setAlerts([
-      { id: 1, severity: 'critical', message: 'Golden Ticket attack detected', user: 'unknown', endpoint: 'WS-ADMIN-01', timestamp: '2026-03-06T12:15:00Z' },
-      { id: 2, severity: 'high', message: 'Kerberoasting activity detected', user: 'svc_backup', endpoint: 'WS-DEV-03', timestamp: '2026-03-06T14:32:00Z' },
-      { id: 3, severity: 'high', message: 'DCSync replication blocked', user: 'admin_compromised', endpoint: 'WS-IT-02', timestamp: '2026-03-06T10:45:00Z' },
-      { id: 4, severity: 'medium', message: 'Password spraying detected', user: 'N/A', endpoint: 'VPN Gateway', timestamp: '2026-03-06T08:00:00Z' }
-    ]);
-    
-    setStats({
-      total_users: 1250,
-      privileged_accounts: 45,
-      active_threats: 2,
-      blocked_attacks: 156,
-      kerberos_anomalies: 8,
-      credential_dumps: 3
-    });
-  };
 
   // Run identity scan
   const runScan = async () => {
@@ -234,16 +151,21 @@ const IdentityProtectionPage = () => {
         include_ntlm: true
       }, { headers: getAuthHeaders() });
 
-      const activeThreats = res?.data?.active_threats ?? 0;
+      const data = res?.data || {};
+      setLastScanResult(data);
+      const activeThreats = data.active_threats ?? 0;
+      const enumerated = data.local_users_enumerated ?? 0;
+      const privileged = data.local_privileged_accounts ?? 0;
+      const summaryText = `${enumerated} local account(s) enumerated, ${privileged} privileged`;
       if (activeThreats > 0) {
-        toast.success(`Scan complete: ${activeThreats} active identity threats`);
+        toast.success(`Scan ${data.scan_id || ''} complete: ${summaryText}; ${activeThreats} active identity threats`);
       } else {
-        toast.info('Scan complete: no active identity threats found in current telemetry window');
+        toast.info(`Scan ${data.scan_id || ''} complete: ${summaryText}; no active identity threats in current telemetry window`);
       }
       await fetchData();
     } catch (error) {
       console.error('Scan failed:', error);
-      toast.success('Scan complete (demo)');
+      toast.error('Identity scan failed: backend did not complete the scan');
     } finally {
       setScanning(false);
     }
@@ -317,6 +239,33 @@ const IdentityProtectionPage = () => {
       />
 
       {/* Stats Cards */}
+      {loadError && (
+        <div className="rounded-xl p-3 text-sm text-red-300" style={identityPanel('red')} data-testid="identity-load-error">{loadError}</div>
+      )}
+
+      {/* Last scan summary (live backend data) */}
+      <div className="rounded-xl p-4" style={identityPanel('cyan')} data-testid="identity-last-scan">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+          <span className="sophia-scan sophia-terminal-label" style={{ color: '#aef7ff' }}>Last Scan</span>
+          {stats.last_scan || lastScanResult ? (
+            <>
+              <span className="font-mono" style={{ color: '#ecfeff' }}>{(lastScanResult?.scan_id) || stats.scan_id || stats.last_scan?.scan_id || 'n/a'}</span>
+              <span style={{ color: '#d7edff' }}>
+                {(() => { const t = lastScanResult?.timestamp || stats.last_scan_at || stats.last_scan?.timestamp; return t ? new Date(t).toLocaleString() : 'n/a'; })()}
+              </span>
+              <span style={{ color: '#d7edff' }}>
+                Local accounts enumerated: <strong>{lastScanResult?.local_users_enumerated ?? stats.local_users_enumerated ?? stats.last_scan?.total_users ?? 0}</strong>
+              </span>
+              <span style={{ color: '#d7edff' }}>
+                Local privileged: <strong>{lastScanResult?.local_privileged_accounts ?? stats.local_privileged_accounts ?? stats.last_scan?.privileged_accounts ?? 0}</strong>
+              </span>
+            </>
+          ) : (
+            <span style={{ color: '#d7edff' }}>No scan has been run yet. Click Run Scan to enumerate local accounts.</span>
+          )}
+        </div>
+      </div>
+
       <div className="grid grid-cols-6 gap-4 mb-6">
         <motion.div 
           initial={{ opacity: 0, y: 20 }}
@@ -549,6 +498,9 @@ const IdentityProtectionPage = () => {
                   ))}
                 </tbody>
               </table>
+              {kerberosEvents.length === 0 && (
+                <p className="p-4 text-sm text-gray-400">No Kerberos events ingested. No external AD/Kerberos telemetry source is configured.</p>
+              )}
             </div>
           )}
 
@@ -591,6 +543,9 @@ const IdentityProtectionPage = () => {
                     </code>
                   </motion.div>
                 ))}
+                {ldapEvents.length === 0 && (
+                  <p className="p-4 text-sm text-gray-400">No LDAP events ingested. No external AD/LDAP telemetry source is configured.</p>
+                )}
               </div>
             </div>
           )}
@@ -742,28 +697,37 @@ const IdentityProtectionPage = () => {
           </div>
 
           {/* AD Health */}
-          <div className="rounded-xl p-4" style={identityPanel('green')}>
+          <div className="rounded-xl p-4" style={identityPanel('green')} data-testid="identity-ad-health">
             <h3 className="font-semibold mb-3 flex items-center gap-2">
               <Server className="h-4 w-4 text-blue-400" />
               AD Health
             </h3>
+            {!stats.ad_health?.configured && (
+              <p className="text-xs text-gray-400 mb-2" data-testid="identity-ad-not-configured">
+                {stats.ad_health?.message || 'No external AD/IdP telemetry source configured; directory health checks are unavailable'}
+              </p>
+            )}
             <div className="space-y-2">
-              <div className="flex items-center justify-between p-2 rounded-lg" style={identityPanel('green')}>
-                <span className="sophia-scan sophia-terminal-label text-sm" style={{ color: '#ecfeff' }}>DC Replication</span>
-                <CheckCircle2 className="h-4 w-4 text-green-400" />
-              </div>
-              <div className="flex items-center justify-between p-2 rounded-lg" style={identityPanel('cyan')}>
-                <span className="sophia-scan sophia-terminal-label text-sm" style={{ color: '#ecfeff' }}>SYSVOL Integrity</span>
-                <CheckCircle2 className="h-4 w-4 text-green-400" />
-              </div>
-              <div className="flex items-center justify-between p-2 rounded-lg" style={identityPanel('yellow')}>
-                <span className="sophia-scan sophia-terminal-label text-sm" style={{ color: '#fff2d2' }}>Kerberos Services</span>
-                <CheckCircle2 className="h-4 w-4 text-green-400" />
-              </div>
-              <div className="flex items-center justify-between p-2 rounded-lg" style={identityPanel('purple')}>
-                <span className="sophia-scan sophia-terminal-label text-sm" style={{ color: '#f3d3ff' }}>LDAPS Enabled</span>
-                <CheckCircle2 className="h-4 w-4 text-green-400" />
-              </div>
+              {[
+                ['DC Replication', 'dc_replication', 'green'],
+                ['SYSVOL Integrity', 'sysvol_integrity', 'cyan'],
+                ['Kerberos Services', 'kerberos_services', 'yellow'],
+                ['LDAPS Enabled', 'ldaps_enabled', 'purple'],
+              ].map(([label, key, tone]) => {
+                const value = stats.ad_health?.checks?.[key] || 'not_configured';
+                return (
+                  <div key={key} className="flex items-center justify-between p-2 rounded-lg" style={identityPanel(tone)}>
+                    <span className="sophia-scan sophia-terminal-label text-sm" style={{ color: '#ecfeff' }}>{label}</span>
+                    {value === 'healthy' || value === 'ok' ? (
+                      <CheckCircle2 className="h-4 w-4 text-green-400" />
+                    ) : (
+                      <span className="text-xs uppercase tracking-wider text-gray-400">
+                        {value === 'not_configured' ? 'Not Configured' : String(value).replace(/_/g, ' ')}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

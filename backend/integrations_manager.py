@@ -1230,6 +1230,19 @@ async def run_suricata(governance_context: Dict[str, Any] = None, params: Dict[s
         return _jobs[job_id]
 
 
+
+def _yara_rule_files(path: Path) -> List[Path]:
+    """List YARA rule files under a directory (or the file itself)."""
+    try:
+        if path.is_file():
+            return [path]
+        if path.is_dir():
+            return sorted(list(path.glob("**/*.yar")) + list(path.glob("**/*.yara")))
+    except Exception:
+        pass
+    return []
+
+
 async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, Any] = None) -> Dict[str, Any]:
     assert_governance_context(governance_context, action="integrations.run_yara")
     payload = params or {}
@@ -1237,18 +1250,26 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
     job_id = await _new_running_job("yara", {"action": action, "params": payload})
     try:
         yara_bin = _tool_binary("yara")
-        rule_dirs = [
-            Path(str(payload.get("rules_path") or "")).expanduser(),
+        requested_rules_path = str(payload.get("rules_path") or "").strip()
+        repo_rules_dir = Path(__file__).resolve().parent.parent / "yara_rules"
+        rule_dirs = []
+        # An empty/default rules_path must not resolve to "." (Path("") == "."),
+        # which made yara try to compile the working directory as a rule file.
+        if requested_rules_path and requested_rules_path not in {".", "./"}:
+            rule_dirs.append(Path(requested_rules_path).expanduser())
+        rule_dirs.extend([
             Path("/yara_rules"),
             Path("/app/yara_rules"),
             Path("/etc/yara/rules"),
             Path("/var/lib/seraph-ai/yara_rules"),
-        ]
+            repo_rules_dir,
+            Path.cwd() / "yara_rules",
+        ])
         resolved_rules_path = ""
         for directory in rule_dirs:
             if not str(directory):
                 continue
-            if directory.exists():
+            if directory.exists() and (directory.is_file() or _yara_rule_files(directory)):
                 resolved_rules_path = str(directory)
                 break
 
@@ -1256,9 +1277,26 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
             rules_path = resolved_rules_path or str(payload.get("rules_path") or "/yara_rules")
             target_path = str(payload.get("target_path") or "/tmp")
             timeout_s = int(payload.get("timeout") or 180)
+            rule_files = _yara_rule_files(Path(rules_path))
             if yara_bin:
-                cmd = [yara_bin, "-r", rules_path, target_path]
-                rc, out, err = await _run_subprocess(cmd, timeout=timeout_s)
+                if rule_files:
+                    # yara takes rule FILES, not directories: scan with each rule file
+                    # and merge the results.
+                    rc, out, err = 0, "", ""
+                    outs, errs = [], []
+                    for rule_file in rule_files:
+                        frc, fout, ferr = await _run_subprocess([yara_bin, "-r", str(rule_file), target_path], timeout=timeout_s)
+                        if frc not in {0, 1} and rc in {0, 1}:
+                            rc = frc
+                        elif rc == 0 and frc == 1:
+                            rc = 1
+                        if fout:
+                            outs.append(fout)
+                        if ferr:
+                            errs.append(ferr)
+                    out, err = "".join(outs), "".join(errs)
+                else:
+                    rc, out, err = await _run_subprocess([yara_bin, "-r", rules_path, target_path], timeout=timeout_s)
             else:
                 docker_bin = _tool_binary("docker")
                 if not docker_bin:
@@ -1281,7 +1319,7 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
                         yara_image,
                         "sh",
                         "-lc",
-                        "apk add --no-cache yara >/dev/null 2>&1 && yara -r /rules /target",
+                        "apk add --no-cache yara >/dev/null 2>&1 && if [ -d /rules ]; then rc=0; for f in /rules/*.yar /rules/*.yara; do [ -f $f ] || continue; yara -r $f /target; c=$?; [ $c -gt 1 ] && rc=$c; done; exit $rc; else yara -r /rules /target; fi",
                     ],
                     timeout=timeout_s,
                 )

@@ -10,6 +10,7 @@ from .dependencies import get_current_user, check_permission, get_db
 
 # Import container security service
 from container_security import container_security, ContainerSecurityManager
+import container_security as container_security_module
 
 router = APIRouter(prefix="/containers", tags=["Container Security"])
 
@@ -159,6 +160,24 @@ async def get_runtime_status(current_user: dict = Depends(get_current_user)):
     # Get event counts from DB
     falco_events = await db.container_runtime_events.count_documents({"source": "falco"}) if db is not None else 0
     suricata_events = await db.container_runtime_events.count_documents({"source": "suricata"}) if db is not None else 0
+
+    # Live alert sources (read-only file tails; never starts Falco/Suricata or loads BPF).
+    falco_file_alerts = 0
+    falco_file_readable = False
+    try:
+        falco_file_readable = container_security.falco.alerts_file_readable()
+        falco_file_alerts = int(container_security.falco.count_alerts())
+    except Exception:
+        pass
+    suricata_live = {"available": False, "alert_count": 0, "path": None}
+    try:
+        suricata_live = container_security_module.count_suricata_alerts()
+    except Exception:
+        pass
+    falco_db_events = falco_events
+    suricata_db_events = suricata_events
+    falco_events = max(falco_events, falco_file_alerts)
+    suricata_events = max(suricata_events, int(suricata_live.get("alert_count") or 0))
     posture_events = await db.container_runtime_events.count_documents({"source": "docker_posture"}) if db is not None else 0
     total_runtime_events = await db.container_runtime_events.count_documents({}) if db is not None else 0
 
@@ -167,11 +186,18 @@ async def get_runtime_status(current_user: dict = Depends(get_current_user)):
             **falco,
             "description": "Runtime threat detection for containers",
             "event_count": falco_events,
+            "db_event_count": falco_db_events,
+            "file_alert_count": falco_file_alerts,
+            "alerts_file_readable": falco_file_readable,
+            "ingestion": "read_only_alert_file",
         },
         "suricata": {
             **suricata,
             "description": "Network IDS/IPS for container traffic",
             "event_count": suricata_events,
+            "db_event_count": suricata_db_events,
+            "eve_alert_count": int(suricata_live.get("alert_count") or 0),
+            "eve_json_available": bool(suricata_live.get("available")),
         },
         "docker_posture": {
             "name": "docker-posture",

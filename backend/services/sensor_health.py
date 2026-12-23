@@ -20,6 +20,11 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
         return None
 
 
+def _as_mapping(value: Any) -> Dict[str, Any]:
+    """Return value if it is a dict; canonical observations may store provenance as a string."""
+    return value if isinstance(value, dict) else {}
+
+
 async def get_sensor_health_summary(
     db: Any,
     *,
@@ -34,13 +39,15 @@ async def get_sensor_health_summary(
     if db is not None and hasattr(db, "canonical_observations"):
         docs = await db.canonical_observations.find({}, {"_id": 0}).to_list(10000)
         for doc in docs:
-            provenance = doc.get("provenance") or {}
-            subject = doc.get("subject") or {}
-            payload = doc.get("payload") or {}
+            provenance = _as_mapping(doc.get("provenance"))
+            subject = _as_mapping(doc.get("subject"))
+            payload = _as_mapping(doc.get("payload"))
+            provenance_label = doc.get("provenance") if isinstance(doc.get("provenance"), str) else None
             sensor_id = (
                 provenance.get("sensor_id")
                 or subject.get("sensor_id")
                 or payload.get("sensor_id")
+                or provenance_label
                 or doc.get("source")
                 or "unknown"
             )

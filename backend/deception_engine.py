@@ -986,6 +986,7 @@ class DeceptionEngine:
             "soft_bans": len(self.soft_bans),
             "recent_events": len(self.events),
             "trap_hits_total": sum(self.trap_hits.values()),
+            "decoy_interactions_total": sum(int(getattr(c, "decoy_interactions", 0) or 0) for c in self.campaigns.values()),
         }
     
     def get_campaigns(self, min_events: int = 5, limit: int = 50) -> List[Dict]:

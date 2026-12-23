@@ -37,7 +37,7 @@ rule Metasploit_Meterpreter
         $m6 = "download" nocase
         $m7 = "getsystem" nocase
     condition:
-        ($m1 or $m2) or ($m4 and any of ($m5, $m6, $m7))
+        ($m1 or $m2 or $m3) or ($m4 and any of ($m5, $m6, $m7))
 }
 
 rule DNS_Tunneling_Indicators

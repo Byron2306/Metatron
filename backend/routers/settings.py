@@ -211,6 +211,34 @@ async def _probe_elasticsearch(es_url: str, api_key: Optional[str] = None) -> Op
     return None
 
 
+async def _resolve_elasticsearch_connection() -> tuple:
+    """Resolve the Elasticsearch URL/api key for index/search/test-event endpoints.
+
+    Uses saved notification settings when present; otherwise falls back to the live
+    deployment (ELASTICSEARCH_URL, then the bundled seraph-elasticsearch/elasticsearch
+    services) exactly like GET /elasticsearch/status.
+    """
+    db = get_db()
+    settings = {}
+    if db is not None:
+        try:
+            settings = await db.notification_settings.find_one({}, {"_id": 0}) or {}
+        except Exception:
+            settings = {}
+    es_url = (settings.get("elasticsearch_url") or "").strip()
+    if es_url:
+        return es_url, settings.get("elasticsearch_api_key")
+    candidates = []
+    env_url = (os.environ.get("ELASTICSEARCH_URL") or "").strip()
+    if env_url:
+        candidates.append(env_url)
+    candidates.extend(["http://seraph-elasticsearch:9200", "http://elasticsearch:9200"])
+    for candidate in dict.fromkeys(candidates):
+        if await _probe_elasticsearch(candidate) is not None:
+            return candidate, None
+    return None, None
+
+
 # Elasticsearch Settings
 @router.get("/elasticsearch/status")
 async def get_elasticsearch_status(current_user: dict = Depends(get_current_user)):
@@ -307,12 +335,8 @@ async def setup_kibana_index_pattern(current_user: dict = Depends(check_permissi
 @router.post("/elasticsearch/log-test-event")
 async def log_test_security_event(current_user: dict = Depends(get_current_user)):
     """Log a test security event to Elasticsearch"""
-    db = get_db()
-    settings = await db.notification_settings.find_one({}, {"_id": 0}) or {}
-    
-    es_url = settings.get("elasticsearch_url")
-    es_api_key = settings.get("elasticsearch_api_key")
-    
+    es_url, es_api_key = await _resolve_elasticsearch_connection()
+
     if not es_url:
         raise HTTPException(status_code=400, detail="Elasticsearch not configured")
     
@@ -337,10 +361,7 @@ async def log_test_security_event(current_user: dict = Depends(get_current_user)
 @router.get("/elasticsearch/indices")
 async def get_elasticsearch_indices(current_user: dict = Depends(get_current_user)):
     """Get Elasticsearch indices"""
-    db = get_db()
-    settings = await db.notification_settings.find_one({}, {"_id": 0}) or {}
-    
-    es_url = settings.get("elasticsearch_url")
+    es_url, es_api_key = await _resolve_elasticsearch_connection()
     if not es_url:
         raise HTTPException(status_code=400, detail="Elasticsearch not configured")
     
@@ -348,7 +369,7 @@ async def get_elasticsearch_indices(current_user: dict = Depends(get_current_use
         from elasticsearch import AsyncElasticsearch
         es_client = AsyncElasticsearch(
             [es_url],
-            api_key=settings.get("elasticsearch_api_key")
+            api_key=es_api_key
         )
         indices = await es_client.cat.indices(format="json")
         await es_client.close()
@@ -360,10 +381,7 @@ async def get_elasticsearch_indices(current_user: dict = Depends(get_current_use
 @router.post("/elasticsearch/search")
 async def search_elasticsearch(index: str, query: dict, current_user: dict = Depends(get_current_user)):
     """Search Elasticsearch"""
-    db = get_db()
-    settings = await db.notification_settings.find_one({}, {"_id": 0}) or {}
-    
-    es_url = settings.get("elasticsearch_url")
+    es_url, es_api_key = await _resolve_elasticsearch_connection()
     if not es_url:
         raise HTTPException(status_code=400, detail="Elasticsearch not configured")
     
@@ -371,7 +389,7 @@ async def search_elasticsearch(index: str, query: dict, current_user: dict = Dep
         from elasticsearch import AsyncElasticsearch
         es_client = AsyncElasticsearch(
             [es_url],
-            api_key=settings.get("elasticsearch_api_key")
+            api_key=es_api_key
         )
         results = await es_client.search(index=index, body=query)
         await es_client.close()
