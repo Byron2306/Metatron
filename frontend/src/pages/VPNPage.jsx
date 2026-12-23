@@ -33,6 +33,7 @@ const VPNPage = () => {
   const { token } = useAuth();
   const [status, setStatus] = useState(null);
   const [peers, setPeers] = useState([]);
+  const [peersMeta, setPeersMeta] = useState({ live_count: 0, peers_source: null });
   const [newPeerName, setNewPeerName] = useState('');
   const [loading, setLoading] = useState(false);
   const [selectedPeerConfig, setSelectedPeerConfig] = useState(null);
@@ -91,10 +92,23 @@ const VPNPage = () => {
     try {
       const res = await axios.get(`${API}/vpn/peers`, { headers });
       setPeers(res.data.peers || []);
+      setPeersMeta({
+        live_count: Number(res.data.live_count) || 0,
+        peers_source: res.data.peers_source || null,
+      });
     } catch (err) {
       console.error('Failed to fetch peers');
     }
   };
+
+  // Connected Peers must reflect the live WireGuard peer count reported by
+  // /vpn/status (server.peers_count) as well as the /vpn/peers listing, so the card
+  // never shows 0 while live peers exist on wg0.
+  const connectedPeerCount = Math.max(
+    peers.length,
+    Number(status?.server?.peers_count) || 0,
+    peersMeta.live_count || 0,
+  );
 
   const handleInitialize = async () => {
     setLoading(true);
@@ -374,7 +388,7 @@ const VPNPage = () => {
             </div>
             <div>
               <p className="sophia-terminal-label text-sm">Connected Peers</p>
-              <p className="sophia-terminal-value text-2xl font-bold text-white">{peers.length}</p>
+              <p className="sophia-terminal-value text-2xl font-bold text-white" data-testid="vpn-connected-peers">{connectedPeerCount}</p>
             </div>
           </div>
         </motion.div>
@@ -453,12 +467,21 @@ const VPNPage = () => {
                     <Badge variant="outline" className={peer.status === 'active' ? 'text-green-400 border-green-500/30' : 'text-slate-400 border-slate-500/30'}>
                       {peer.status}
                     </Badge>
-                    <Button size="sm" variant="outline" onClick={() => handleGetConfig(peer.peer_id, peer.name)} data-testid={`download-peer-${peer.peer_id}`}>
-                      <Download className="w-4 h-4" />
-                    </Button>
-                    <Button size="sm" variant="destructive" onClick={() => handleRemovePeer(peer.peer_id)}>
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
+                    {peer.source === 'wg_show_live' && (
+                      <Badge variant="outline" className="text-blue-300 border-blue-500/30" title={peer.public_key}>
+                        live wg0{peer.endpoint ? ` · ${peer.endpoint}` : ''}
+                      </Badge>
+                    )}
+                    {!peer.read_only && (
+                      <>
+                        <Button size="sm" variant="outline" onClick={() => handleGetConfig(peer.peer_id, peer.name)} data-testid={`download-peer-${peer.peer_id}`}>
+                          <Download className="w-4 h-4" />
+                        </Button>
+                        <Button size="sm" variant="destructive" onClick={() => handleRemovePeer(peer.peer_id)}>
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
               ))}

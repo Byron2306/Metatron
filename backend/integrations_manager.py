@@ -1243,6 +1243,109 @@ def _yara_rule_files(path: Path) -> List[Path]:
     return []
 
 
+def _yara_candidate_rule_dirs(requested_rules_path: str = "") -> List[Path]:
+    """Candidate YARA rule locations, most authoritative first.
+
+    The rules bundled with the deployed backend (backend/yara_rules, i.e.
+    /app/backend/yara_rules) come before the /app/yara_rules bind mount, which on the
+    live deployment points at an older checkout whose network_threats.yar fails to
+    compile ("$m3" referenced but not defined).
+    """
+    backend_dir = Path(__file__).resolve().parent
+    candidates: List[Path] = []
+    requested = str(requested_rules_path or "").strip()
+    # An empty/default rules_path must not resolve to "." (Path("") == "."),
+    # which made yara try to compile the working directory as a rule file.
+    if requested and requested not in {".", "./"}:
+        candidates.append(Path(requested).expanduser())
+    env_dir = (os.environ.get("YARA_RULES_DIR") or "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.extend([
+        backend_dir / "yara_rules",
+        backend_dir.parent / "yara_rules",
+        Path("/yara_rules"),
+        Path("/app/yara_rules"),
+        Path("/etc/yara/rules"),
+        Path("/var/lib/seraph-ai/yara_rules"),
+        Path.cwd() / "yara_rules",
+    ])
+    out: List[Path] = []
+    seen = set()
+    for c in candidates:
+        key = str(c)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
+
+
+def _yara_compile_check(rule_file: Path) -> Tuple[bool, str]:
+    """Return (compiles, error). Uses yarac when available, else yara itself."""
+    import subprocess
+
+    yarac = shutil.which("yarac")
+    yara_bin = shutil.which("yara")
+    try:
+        if yarac:
+            proc = subprocess.run([yarac, str(rule_file), os.devnull], capture_output=True, text=True, timeout=60)
+        elif yara_bin:
+            proc = subprocess.run([yara_bin, str(rule_file), os.devnull], capture_output=True, text=True, timeout=60)
+        else:
+            return True, ""
+    except Exception as exc:
+        return True, f"compile check unavailable: {exc.__class__.__name__}"
+    if proc.returncode == 0:
+        return True, ""
+    return False, (proc.stderr or proc.stdout or "").strip()[-500:]
+
+
+def _yara_partition_rule_files(rule_files: List[Path]) -> Tuple[List[Path], List[Dict[str, str]]]:
+    valid: List[Path] = []
+    invalid: List[Dict[str, str]] = []
+    for f in rule_files:
+        ok, err = _yara_compile_check(f)
+        if ok:
+            valid.append(f)
+        else:
+            invalid.append({"file": str(f), "error": err})
+    return valid, invalid
+
+
+def _yara_resolve_rules(requested_rules_path: str = "") -> Dict[str, Any]:
+    """Pick the first candidate rules location that has at least one compilable rule file.
+
+    Broken rule files are reported (never silently used), and a location whose rule
+    files all fail to compile is skipped in favour of the next candidate.
+    """
+    candidates = _yara_candidate_rule_dirs(requested_rules_path)
+    skipped_dirs: List[Dict[str, Any]] = []
+    fallback: Optional[Dict[str, Any]] = None
+    for directory in candidates:
+        try:
+            exists = directory.exists()
+        except Exception:
+            exists = False
+        if not exists:
+            continue
+        files = _yara_rule_files(directory)
+        if not files:
+            continue
+        valid, invalid = _yara_partition_rule_files(files)
+        entry = {"path": str(directory), "valid": valid, "invalid": invalid, "files": files}
+        if valid:
+            entry["skipped_dirs"] = skipped_dirs
+            return entry
+        skipped_dirs.append({"path": str(directory), "invalid_rule_files": invalid})
+        if fallback is None:
+            fallback = entry
+    if fallback is not None:
+        fallback["skipped_dirs"] = skipped_dirs
+        return fallback
+    return {"path": "", "valid": [], "invalid": [], "files": [], "skipped_dirs": skipped_dirs}
+
+
 async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, Any] = None) -> Dict[str, Any]:
     assert_governance_context(governance_context, action="integrations.run_yara")
     payload = params or {}
@@ -1251,40 +1354,26 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
     try:
         yara_bin = _tool_binary("yara")
         requested_rules_path = str(payload.get("rules_path") or "").strip()
-        repo_rules_dir = Path(__file__).resolve().parent.parent / "yara_rules"
-        rule_dirs = []
-        # An empty/default rules_path must not resolve to "." (Path("") == "."),
-        # which made yara try to compile the working directory as a rule file.
-        if requested_rules_path and requested_rules_path not in {".", "./"}:
-            rule_dirs.append(Path(requested_rules_path).expanduser())
-        rule_dirs.extend([
-            Path("/yara_rules"),
-            Path("/app/yara_rules"),
-            Path("/etc/yara/rules"),
-            Path("/var/lib/seraph-ai/yara_rules"),
-            repo_rules_dir,
-            Path.cwd() / "yara_rules",
-        ])
-        resolved_rules_path = ""
-        for directory in rule_dirs:
-            if not str(directory):
-                continue
-            if directory.exists() and (directory.is_file() or _yara_rule_files(directory)):
-                resolved_rules_path = str(directory)
-                break
+        resolved = _yara_resolve_rules(requested_rules_path)
+        resolved_rules_path = resolved["path"]
+        rule_dirs = _yara_candidate_rule_dirs(requested_rules_path)
 
         if action == "scan":
             rules_path = resolved_rules_path or str(payload.get("rules_path") or "/yara_rules")
             target_path = str(payload.get("target_path") or "/tmp")
             timeout_s = int(payload.get("timeout") or 180)
             rule_files = _yara_rule_files(Path(rules_path))
+            valid_files = list(resolved["valid"]) if resolved_rules_path else []
+            invalid_files = list(resolved["invalid"]) if resolved_rules_path else []
             if yara_bin:
                 if rule_files:
-                    # yara takes rule FILES, not directories: scan with each rule file
-                    # and merge the results.
+                    # yara takes rule FILES, not directories: scan with each compilable
+                    # rule file and merge the results. Rule files that fail to compile
+                    # are skipped and reported instead of polluting stderr / failing
+                    # the whole scan.
                     rc, out, err = 0, "", ""
                     outs, errs = [], []
-                    for rule_file in rule_files:
+                    for rule_file in valid_files:
                         frc, fout, ferr = await _run_subprocess([yara_bin, "-r", str(rule_file), target_path], timeout=timeout_s)
                         if frc not in {0, 1} and rc in {0, 1}:
                             rc = frc
@@ -1295,6 +1384,9 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
                         if ferr:
                             errs.append(ferr)
                     out, err = "".join(outs), "".join(errs)
+                    if rule_files and not valid_files:
+                        rc = 2
+                        err = (err + "no compilable YARA rule files in " + rules_path).strip()
                 else:
                     rc, out, err = await _run_subprocess([yara_bin, "-r", rules_path, target_path], timeout=timeout_s)
             else:
@@ -1307,19 +1399,26 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
                 # Image choice is intentionally boring; can be overridden by env.
                 yara_image = os.environ.get("YARA_DOCKER_IMAGE") or "alpine:3.20"
                 # Ensure rules and target are readable inside the container.
+                mounts = ["-v", f"{rules_path}:/rules:ro"]
+                if valid_files and Path(rules_path).is_dir():
+                    names = " ".join("/rules/" + str(f.relative_to(Path(rules_path))) for f in valid_files)
+                    scan_cmd = "apk add --no-cache yara >/dev/null 2>&1 && rc=0; for f in " + names + "; do [ -f \"$f\" ] || continue; yara -r \"$f\" /target; c=$?; [ $c -gt 1 ] && rc=$c; done; exit $rc"
+                elif Path(rules_path).is_dir():
+                    scan_cmd = "echo 'no compilable YARA rule files' >&2; exit 2"
+                else:
+                    scan_cmd = "apk add --no-cache yara >/dev/null 2>&1 && yara -r /rules /target"
                 rc, out, err = await _run_subprocess(
                     [
                         docker_bin,
                         "run",
                         "--rm",
-                        "-v",
-                        f"{rules_path}:/rules:ro",
+                        *mounts,
                         "-v",
                         f"{target_path}:/target:ro",
                         yara_image,
                         "sh",
                         "-lc",
-                        "apk add --no-cache yara >/dev/null 2>&1 && if [ -d /rules ]; then rc=0; for f in /rules/*.yar /rules/*.yara; do [ -f $f ] || continue; yara -r $f /target; c=$?; [ $c -gt 1 ] && rc=$c; done; exit $rc; else yara -r /rules /target; fi",
+                        scan_cmd,
                     ],
                     timeout=timeout_s,
                 )
@@ -1330,6 +1429,9 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
                 "stderr": err[-4000:],
                 "rules_path": rules_path,
                 "target_path": target_path,
+                "rule_files_scanned": [str(f) for f in valid_files],
+                "invalid_rule_files": invalid_files,
+                "skipped_rule_dirs": resolved.get("skipped_dirs", []),
             }
             await _persist_job(job_id, status="completed" if rc in {0, 1} else "failed", result=result)
             return _jobs[job_id]
@@ -1337,8 +1439,11 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
         # status
         rule_count = 0
         for directory in rule_dirs:
-            if directory.exists():
-                rule_count += sum(1 for _ in directory.glob("**/*.yar")) + sum(1 for _ in directory.glob("**/*.yara"))
+            try:
+                if directory.exists() and directory.is_dir():
+                    rule_count += sum(1 for _ in directory.glob("**/*.yar")) + sum(1 for _ in directory.glob("**/*.yara"))
+            except Exception:
+                pass
         version = ""
         if yara_bin:
             rc, out, _ = await _run_subprocess([yara_bin, "--version"], timeout=10)
@@ -1351,6 +1456,9 @@ async def run_yara(governance_context: Dict[str, Any] = None, params: Dict[str, 
             "version": version,
             "rule_count": rule_count,
             "rules_path": resolved_rules_path,
+            "valid_rule_files": [str(f) for f in resolved.get("valid", [])],
+            "invalid_rule_files": resolved.get("invalid", []),
+            "skipped_rule_dirs": resolved.get("skipped_dirs", []),
             "docker_image": os.environ.get("YARA_DOCKER_IMAGE") or "alpine:3.20",
         }
         await _persist_job(job_id, status="completed", result={"action": action, "result": result})
