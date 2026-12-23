@@ -1273,42 +1273,14 @@ class VirtualNetworkSensor:
         }
 
     def _looks_like_dga(self, domain: str) -> bool:
-        """Check if domain looks like DGA-generated"""
-        # Remove TLD
-        parts = domain.split('.')
-        if len(parts) < 2:
-            return False
-        
-        name = parts[0]
-        
-        # Check entropy
-        if len(name) < 8:
-            return False
-        
-        # Count consonants vs vowels
-        vowels = set('aeiou')
-        consonants = sum(1 for c in name.lower() if c.isalpha() and c not in vowels)
-        total_alpha = sum(1 for c in name if c.isalpha())
-        
-        if total_alpha == 0:
-            return False
-        
-        consonant_ratio = consonants / total_alpha
-        
-        # DGA domains tend to have unusual consonant ratios
-        if consonant_ratio > 0.8 or consonant_ratio < 0.3:
-            return True
-        
-        # Check for random-looking strings
-        if len(set(name)) > len(name) * 0.7 and len(name) > 10:
-            return True
-        
-        return False
-    
-    # =========================================================================
-    # TLS FINGERPRINTING
-    # =========================================================================
-    
+        """Check if domain looks like DGA-generated using entropy, vowel/consonant ratio, and benign allowlist."""
+        try:
+            from telemetry_pipeline import is_dga_domain
+        except ImportError:
+            from backend.telemetry_pipeline import is_dga_domain
+        flagged, _metrics = is_dga_domain(domain)
+        return flagged
+
     def record_tls_fingerprint(self, ja3_hash: str, ja3_string: str = None,
                                known_client: str = None) -> TLSFingerprint:
         """Record a TLS fingerprint"""

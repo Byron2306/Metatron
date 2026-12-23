@@ -978,13 +978,80 @@ def _build_coverage_response(force_refresh: bool = False) -> Dict[str, Any]:
     return result
 
 
+async def _compute_live_observed_coverage() -> Dict[str, Any]:
+    """Compute genuinely observed MITRE techniques from live alerts, threats, and incidents in MongoDB."""
+    from .dependencies import get_db
+
+    observed: set[str] = set()
+    alert_count = 0
+    threat_count = 0
+    incident_count = 0
+    db = get_db()
+    if db is not None:
+        try:
+            alerts = await db.alerts.find({"mitre_technique": {"$exists": True, "$ne": None}}, {"_id": 0, "mitre_technique": 1}).to_list(1000)
+            alert_count = len(alerts)
+            for a in alerts:
+                tid = str(a.get("mitre_technique") or "").strip().upper()
+                if tid.startswith("T"):
+                    observed.add(tid)
+        except Exception:
+            pass
+        try:
+            threats = await db.threats.find({"mitre_technique": {"$exists": True, "$ne": None}}, {"_id": 0, "mitre_technique": 1}).to_list(500)
+            threat_count = len(threats)
+            for t in threats:
+                tid = str(t.get("mitre_technique") or "").strip().upper()
+                if tid.startswith("T"):
+                    observed.add(tid)
+        except Exception:
+            pass
+        try:
+            incs = await db.incidents.find({"mitre_techniques": {"$exists": True}}, {"_id": 0, "mitre_techniques": 1}).to_list(500)
+            incident_count = len(incs)
+            for inc in incs:
+                for tid in inc.get("mitre_techniques") or []:
+                    t_str = str(tid or "").strip().upper()
+                    if t_str.startswith("T"):
+                        observed.add(t_str)
+        except Exception:
+            pass
+
+    return {
+        "live_observed_techniques": sorted(observed),
+        "live_observed_techniques_count": len(observed),
+        "live_alerts_with_mitre": alert_count,
+        "live_threats_with_mitre": threat_count,
+        "live_incidents_with_mitre": incident_count,
+    }
+
+
 @router.get("/coverage")
 async def mitre_coverage(
     refresh: bool = Query(False),
     profile: str = Query("default"),
     current_user: dict = Depends(get_current_user),
 ):
-    return _build_coverage_response(force_refresh=refresh)
+    base = dict(_build_coverage_response(force_refresh=refresh))
+    live = await _compute_live_observed_coverage()
+    enterprise_total = int(base.get("enterprise_technique_total") or 1)
+    live_pct = round((live["live_observed_techniques_count"] / enterprise_total) * 100.0, 2) if enterprise_total else 0.0
+    base["catalog_mapped_coverage"] = {
+        "enterprise_technique_total": enterprise_total,
+        "roadmap_coverage_percent_gte3": base.get("roadmap_coverage_percent_gte3", 0.0),
+        "tvr_validated_count": base.get("tvr_validated_count", 0),
+        "source": "static_catalog_and_sigma_mapping",
+    }
+    base["live_observed_coverage"] = {
+        **live,
+        "live_observed_percent_of_enterprise": live_pct,
+        "source": "mongodb_alerts_threats_incidents",
+    }
+    base["coverage_honesty_note"] = (
+        "catalog_mapped_coverage reflects static Sigma/TVR rule mappings; "
+        "live_observed_coverage reflects techniques actually observed in live alerts, threats, and incidents."
+    )
+    return base
 
 
 @router.get("/tactics")

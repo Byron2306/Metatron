@@ -384,7 +384,7 @@ def _scan(env, params):
 def test_yara_bundled_rules_exist_and_match_repo_rules():
     bundled = REPO_ROOT / "backend" / "yara_rules"
     files = sorted(f.name for f in bundled.glob("*.yar"))
-    assert files == ["malware_generic.yar", "network_threats.yar", "persistence.yar"]
+    assert files == ["linux_threats.yar", "malware_generic.yar", "network_threats.yar", "persistence.yar"]
     assert "$m1 or $m2 or $m3" in (bundled / "network_threats.yar").read_text()
     repo_rules = REPO_ROOT / "yara_rules"
     if repo_rules.is_dir():

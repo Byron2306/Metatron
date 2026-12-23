@@ -41,6 +41,15 @@ from enum import Enum
 try:
     import psutil
     PSUTIL_AVAILABLE = True
+    try:
+        from core.host_containment import configure_psutil_host_proc as _cfg_host_proc
+        _cfg_host_proc()
+    except Exception:
+        try:
+            from unified_agent.core.host_containment import configure_psutil_host_proc as _cfg_host_proc
+            _cfg_host_proc()
+        except Exception:
+            pass
 except ImportError:
     PSUTIL_AVAILABLE = False
 
@@ -15735,12 +15744,16 @@ class UnifiedAgent:
                         result['status'] = 'failed'
                 
             elif cmd_type == 'quarantine_file':
-                filepath = params.get('filepath')
+                filepath = params.get('filepath') or params.get('path')
                 if filepath:
-                    if not self._is_admin:
-                        result['result'] = {'warning': 'Agent not running with admin privileges - quarantine may fail', 'is_admin': False}
-                    success = self.remediation.quarantine_file(Path(filepath))
-                    result['result'] = {'quarantined': success, 'filepath': filepath, 'is_admin': self._is_admin}
+                    try:
+                        from core.host_containment import quarantine_file_safe as _hc_quarantine
+                    except ImportError:
+                        from unified_agent.core.host_containment import quarantine_file_safe as _hc_quarantine
+                    q_res = _hc_quarantine(str(filepath), quarantine_dir=params.get('quarantine_dir'), reason=str(params.get('reason', 'agent_command')))
+                    result['result'] = {**q_res, 'filepath': filepath, 'is_admin': self._is_admin}
+                    if not q_res.get('quarantined'):
+                        result['status'] = 'failed' 
                 else:
                     result['status'] = 'failed'
                     result['result'] = {'error': 'No filepath provided'}
@@ -15795,6 +15808,95 @@ class UnifiedAgent:
                 # Schedule restart
                 threading.Thread(target=self._delayed_restart, daemon=True).start()
                 
+            elif cmd_type == 'isolate_host':
+                try:
+                    from core.host_containment import isolate_host as _hc_isolate
+                except ImportError:
+                    from unified_agent.core.host_containment import isolate_host as _hc_isolate
+                iso_res = _hc_isolate(
+                    backend_url=params.get('backend_url') or getattr(self.config, 'server_url', None),
+                    ssh_port=int(params.get('ssh_port', 22)),
+                    extra_allow_cidrs=params.get('extra_allow_cidrs'),
+                    dry_run=bool(params.get('dry_run', False)),
+                )
+                result['result'] = iso_res
+                if not iso_res.get('isolated'):
+                    result['status'] = 'failed'
+
+            elif cmd_type == 'unisolate_host':
+                try:
+                    from core.host_containment import unisolate_host as _hc_unisolate
+                except ImportError:
+                    from unified_agent.core.host_containment import unisolate_host as _hc_unisolate
+                uniso_res = _hc_unisolate(dry_run=bool(params.get('dry_run', False)))
+                result['result'] = uniso_res
+                if not uniso_res.get('unisolated'):
+                    result['status'] = 'failed'
+
+            elif cmd_type == 'kill_process_tree':
+                try:
+                    from core.host_containment import kill_process_tree as _hc_kill_tree
+                except ImportError:
+                    from unified_agent.core.host_containment import kill_process_tree as _hc_kill_tree
+                pid = params.get('pid')
+                if pid is None:
+                    result['status'] = 'failed'
+                    result['result'] = {'error': 'No pid provided'}
+                else:
+                    kill_res = _hc_kill_tree(
+                        int(pid),
+                        proc_root=params.get('proc_root'),
+                        grace_seconds=float(params.get('grace_seconds', 2.0)),
+                        dry_run=bool(params.get('dry_run', False)),
+                    )
+                    result['result'] = kill_res
+                    if not kill_res.get('killed'):
+                        result['status'] = 'failed'
+
+            elif cmd_type == 'capture_triage_bundle':
+                try:
+                    from core.host_containment import capture_triage_bundle as _hc_triage
+                except ImportError:
+                    from unified_agent.core.host_containment import capture_triage_bundle as _hc_triage
+                triage_res = _hc_triage(
+                    triage_dir=params.get('triage_dir'),
+                    proc_root=params.get('proc_root'),
+                    extra_files=params.get('extra_files'),
+                )
+                result['result'] = triage_res
+                if not triage_res.get('captured'):
+                    result['status'] = 'failed'
+
+            elif cmd_type == 'restore_quarantine_file':
+                try:
+                    from core.host_containment import restore_quarantine_file_safe as _hc_restore
+                except ImportError:
+                    from unified_agent.core.host_containment import restore_quarantine_file_safe as _hc_restore
+                qid = params.get('quarantine_id')
+                if not qid:
+                    result['status'] = 'failed'
+                    result['result'] = {'error': 'No quarantine_id provided'}
+                else:
+                    rest_res = _hc_restore(str(qid), quarantine_dir=params.get('quarantine_dir'))
+                    result['result'] = rest_res
+                    if not rest_res.get('restored'):
+                        result['status'] = 'failed'
+
+            elif cmd_type == 'unblock_ip':
+                ip = params.get('ip')
+                if ip:
+                    try:
+                        proc = subprocess.run(['iptables', '-D', 'INPUT', '-s', str(ip), '-j', 'DROP'], capture_output=True, text=True, timeout=10)
+                        result['result'] = {'unblocked': proc.returncode == 0, 'ip': ip, 'stderr': proc.stderr.strip()}
+                        if proc.returncode != 0:
+                            result['status'] = 'failed'
+                    except Exception as _exc:
+                        result['status'] = 'failed'
+                        result['result'] = {'unblocked': False, 'ip': ip, 'error': str(_exc)}
+                else:
+                    result['status'] = 'failed'
+                    result['result'] = {'error': 'No IP provided'}
+
             else:
                 result['status'] = 'unknown_command'
                 result['result'] = {'error': f'Unknown command type: {cmd_type}'}

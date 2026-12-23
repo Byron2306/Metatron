@@ -143,7 +143,7 @@ from routers.ransomware import router as ransomware_router
 from routers.containers import router as containers_router
 from routers.vpn import router as vpn_router
 from routers.integrations import router as integrations_router
-from routers.correlation import router as correlation_router
+from routers.correlation import router as correlation_router, incidents_router
 from routers.edr import router as edr_router
 soar_router = None
 try:
@@ -245,6 +245,7 @@ app.include_router(containers_router, prefix="/api")
 app.include_router(vpn_router, prefix="/api")
 app.include_router(integrations_router, prefix="/api")
 app.include_router(correlation_router, prefix="/api")
+app.include_router(incidents_router, prefix="/api")
 app.include_router(edr_router, prefix="/api")
 if soar_router is not None:
     app.include_router(soar_router, prefix="/api")
@@ -655,7 +656,39 @@ async def startup():
         await db.alerts.create_index([("created_at", -1)])
         await db.threats.create_index([("created_at", -1)])
         await db.unified_agents.create_index([("last_heartbeat", -1)])
+        await db.incidents.create_index([("updated_at", -1)])
+        await db.blocked_ips.create_index([("ip", 1)], unique=True)
+        await db.agent_commands.create_index([("agent_id", 1), ("status", 1)])
         logger.info("MongoDB indexes ensured")
+    except Exception as e:
+        logger.warning(f"Failed to ensure MongoDB indexes: {e}")
+
+    # Start Unified Telemetry Pipeline, FIM, Deception Decoys, and Automated YARA
+    try:
+        from telemetry_pipeline import telemetry_pipeline
+        from threat_response import FirewallManager
+        from deception_engine import decoy_listener_manager
+        from ransomware_protection import fim_monitor
+        from yara_scanner import automated_yara_scanner
+
+        telemetry_pipeline.set_database(db)
+        FirewallManager.configure_db(db)
+        decoy_listener_manager.set_database(db)
+        fim_monitor.set_database(db)
+        fim_monitor.build_baseline()
+
+        if os.environ.get("SERAPH_TELEMETRY_PIPELINE_ENABLED", "true").lower() in {"1", "true", "yes"}:
+            telemetry_pipeline.start()
+        if os.environ.get("SERAPH_DECOY_LISTENERS_ENABLED", "false").lower() in {"1", "true", "yes"}:
+            await decoy_listener_manager.start()
+        if os.environ.get("SERAPH_YARA_AUTO_SCAN_ENABLED", "false").lower() in {"1", "true", "yes"}:
+            automated_yara_scanner.start()
+        logger.info("SERAPH real defense capabilities initialized")
+    except Exception as e:
+        logger.warning(f"Failed to initialize defense capability services: {e}")
+
+    try:
+        pass
     except Exception as e:
         logger.warning(f"Failed to ensure MongoDB indexes: {e}")
 
@@ -664,6 +697,15 @@ async def startup():
 async def shutdown():
     """Cleanup on shutdown"""
     logger.info("Shutting down Seraph AI Defense System...")
+    try:
+        from telemetry_pipeline import telemetry_pipeline
+        from deception_engine import decoy_listener_manager
+        from yara_scanner import automated_yara_scanner
+        await telemetry_pipeline.stop()
+        await decoy_listener_manager.stop()
+        await automated_yara_scanner.stop()
+    except Exception as e:
+        logger.debug(f"Defense capability shutdown error: {e}")
     
     # Stop the CCE Worker
     try:

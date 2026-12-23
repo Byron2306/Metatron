@@ -1067,6 +1067,63 @@ class SigmaEngine:
         }
 
 
+    def get_live_rules(self, max_rules: int = 400) -> List[Dict[str, Any]]:
+        """Return curated high-signal Linux/network/web/auth Sigma rules (excluding Windows-only rules)."""
+        cached = getattr(self, "_live_rules_cache", None)
+        if cached is not None:
+            return cached
+        live: List[Dict[str, Any]] = []
+        allowed_products = {"linux", "network", "zeek", "webserver", "proxy", "firewall", "dns", "auditd", ""}
+        allowed_categories = {"process_creation", "network_connection", "dns_query", "file_event", "webserver", "proxy", "authentication", ""}
+        for rule in self.rules:
+            ls = rule.get("logsource") or {}
+            product = str(ls.get("product") or "").lower()
+            category = str(ls.get("category") or "").lower()
+            level = str(rule.get("level") or "medium").lower()
+            source_file = str(rule.get("source_file") or "").lower()
+            if product == "windows" or "/windows/" in source_file:
+                continue
+            if product in allowed_products or category in allowed_categories:
+                if level in {"critical", "high", "medium"}:
+                    live.append(rule)
+            if len(live) >= max_rules:
+                break
+        self._live_rules_cache = live
+        return live
+
+    def evaluate_live_event(self, event: Dict[str, Any], max_matches: int = 10) -> Dict[str, Any]:
+        """Evaluate a live normalized telemetry event against curated Linux/network Sigma rules."""
+        normalized_event = {str(k): v for k, v in (event or {}).items()}
+        raw_text = self._to_text(normalized_event)
+        live_rules = self.get_live_rules()
+        matches: List[Dict[str, Any]] = []
+
+        for rule in live_rules:
+            detections = {str(k).lower(): v for k, v in rule.get("detection", {}).items()}
+            condition = str(detections.get("condition") or "selection")
+            matched = self._evaluate_condition(condition, detections, normalized_event, raw_text)
+            if matched:
+                matches.append(
+                    {
+                        "id": rule["id"],
+                        "title": rule["title"],
+                        "level": rule["level"],
+                        "status": rule["status"],
+                        "attack_techniques": rule["attack_techniques"],
+                        "source_file": rule["source_file"],
+                    }
+                )
+            if len(matches) >= max_matches:
+                break
+
+        return {
+            "event_fields": len(normalized_event),
+            "rules_evaluated": len(live_rules),
+            "matches_found": len(matches),
+            "matches": matches,
+        }
+
+
 sigma_engine = SigmaEngine()
 
 def get_car_telemetry_requirements(technique_ids: list[str] | None = None) -> dict[str, Any]:

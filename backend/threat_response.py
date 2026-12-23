@@ -27,6 +27,7 @@ import asyncio
 import subprocess
 import platform
 import hashlib
+import uuid
 import shutil
 import random
 from datetime import datetime, timezone, timedelta
@@ -224,121 +225,172 @@ class FirewallManager:
             return "pf"
         return "none"
     
+    _db = None
+    PROTECTED_DNS_RESOLVERS = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "127.0.0.53"}
+
     @classmethod
-    async def block_ip(cls, ip: str, reason: str = "", duration_hours: int = 24) -> ResponseResult:
-        """Block an IP address"""
-        firewall = cls._detect_firewall()
-        cmd = None
-        rollback_cmd = None
-        
+    def configure_db(cls, db):
+        cls._db = db
+        FirewallManager.configure_db(db)
+
+    @classmethod
+    def is_protected_ip(cls, ip: str) -> tuple[bool, str]:
+        """Safety allowlist preventing lockout of loopback, Tailscale, local/gateway, or DNS IPs."""
+        import ipaddress as _ipaddr
+        raw = str(ip or "").strip()
         try:
-            if firewall == "iptables":
-                cmd = f"sudo iptables -A INPUT -s {ip} -j DROP"
-                rollback_cmd = f"sudo iptables -D INPUT -s {ip} -j DROP"
-            elif firewall == "firewalld":
-                cmd = f"sudo firewall-cmd --add-rich-rule='rule family=ipv4 source address={ip} reject' --permanent && sudo firewall-cmd --reload"
-                rollback_cmd = f"sudo firewall-cmd --remove-rich-rule='rule family=ipv4 source address={ip} reject' --permanent && sudo firewall-cmd --reload"
-            elif firewall == "ufw":
-                cmd = f"sudo ufw deny from {ip}"
-                rollback_cmd = f"sudo ufw delete deny from {ip}"
-            elif firewall == "windows":
-                cmd = f'netsh advfirewall firewall add rule name="Block {ip}" dir=in action=block remoteip={ip}'
-                rollback_cmd = f'netsh advfirewall firewall delete rule name="Block {ip}"'
-            else:
-                return ResponseResult(
-                    action=ResponseAction.BLOCK_IP,
-                    status=ResponseStatus.FAILED,
-                    message=f"No supported firewall found on this system",
-                    details={"ip": ip, "firewall": "none"}
-                )
-            
-            # Execute block command
-            process = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-            
-            if process.returncode == 0:
-                cls.blocked_ips[ip] = datetime.now(timezone.utc) + timedelta(hours=duration_hours)
-                logger.info(f"Blocked IP {ip}: {reason}")
-                
-                return ResponseResult(
-                    action=ResponseAction.BLOCK_IP,
-                    status=ResponseStatus.SUCCESS,
-                    message=f"Successfully blocked IP {ip}",
-                    rollback_info={"command": rollback_cmd, "ip": ip},
-                    details={"ip": ip, "reason": reason, "duration_hours": duration_hours, "firewall": firewall}
-                )
-            else:
-                return ResponseResult(
-                    action=ResponseAction.BLOCK_IP,
-                    status=ResponseStatus.FAILED,
-                    message=f"Failed to block IP: {stderr.decode()}",
-                    details={"ip": ip, "error": stderr.decode()}
-                )
-                
-        except Exception as e:
-            logger.error(f"Error blocking IP {ip}: {e}")
+            addr = _ipaddr.ip_address(raw)
+        except ValueError:
+            return True, f"invalid_ip:{raw}"
+
+        if addr.is_loopback:
+            return True, "protected_loopback_127.0.0.0/8"
+        if addr.is_link_local:
+            return True, "protected_link_local"
+        if addr.is_multicast:
+            return True, "protected_multicast"
+        if addr.is_unspecified:
+            return True, "protected_unspecified"
+        if raw in cls.PROTECTED_DNS_RESOLVERS:
+            return True, f"protected_dns_resolver:{raw}"
+        if isinstance(addr, _ipaddr.IPv4Address):
+            if addr in _ipaddr.ip_network("100.64.0.0/10"):
+                return True, "protected_tailscale_100.64.0.0/10"
+            # Protect RFC1918 gateway (.1) and configured protected IPs
+            if addr.is_private and raw.endswith(".1"):
+                return True, f"protected_rfc1918_gateway:{raw}"
+        extra = [x.strip() for x in os.environ.get("SERAPH_PROTECTED_IPS", "").split(",") if x.strip()]
+        if raw in extra:
+            return True, f"protected_configured_ip:{raw}"
+        return False, ""
+
+    @classmethod
+    async def _resolve_target_agent_id(cls, db, agent_id: Optional[str] = None) -> str:
+        if agent_id:
+            return agent_id
+        if db is not None:
+            try:
+                agent = await db.agents.find_one({"status": {"$in": ["online", "active", "connected", "IN_SYNC"]}}, {"_id": 0, "id": 1, "agent_id": 1})
+                if not agent:
+                    agent = await db.agents.find_one({}, {"_id": 0, "id": 1, "agent_id": 1})
+                if agent:
+                    return str(agent.get("agent_id") or agent.get("id") or "seraph-unified-agent")
+            except Exception:
+                pass
+        return os.environ.get("SERAPH_DEFAULT_AGENT_ID", "seraph-unified-agent")
+
+    @classmethod
+    async def block_ip(
+        cls,
+        ip: str,
+        reason: str = "",
+        duration_hours: int = 24,
+        agent_id: Optional[str] = None,
+        db=None,
+    ) -> ResponseResult:
+        """Route IP blocking cleanly through the host-networked unified agent (never sudo iptables in backend)."""
+        protected, p_reason = cls.is_protected_ip(ip)
+        if protected:
+            logger.warning(f"Refusing to block protected IP {ip}: {p_reason}")
             return ResponseResult(
                 action=ResponseAction.BLOCK_IP,
                 status=ResponseStatus.FAILED,
-                message=f"Error: {str(e)}",
-                details={"ip": ip, "error": str(e)}
+                message=f"Refused to block protected IP {ip} ({p_reason})",
+                details={"ip": ip, "blocked_by_safety": True, "reason": p_reason},
             )
-    
+
+        target_db = db if db is not None else cls._db
+        if target_db is None:
+            target_db = getattr(AgenticResponseEngine, "_db", None)
+
+        resolved_agent = await cls._resolve_target_agent_id(target_db, agent_id=agent_id)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(hours=duration_hours)
+        command_id = f"cmd_block_{uuid.uuid4().hex[:10]}"
+
+        command_doc = {
+            "id": command_id,
+            "command_id": command_id,
+            "agent_id": resolved_agent,
+            "command_type": "block_ip",
+            "params": {"ip": ip, "reason": reason, "duration_hours": duration_hours},
+            "status": "pending",
+            "created_at": now.isoformat(),
+            "source": "threat_response.FirewallManager",
+        }
+        block_doc = {
+            "ip": ip,
+            "reason": reason,
+            "duration_hours": duration_hours,
+            "agent_id": resolved_agent,
+            "command_id": command_id,
+            "status": "active",
+            "blocked_at": now.isoformat(),
+            "expires_at": expires_at.isoformat(),
+        }
+
+        if target_db is not None:
+            await target_db.agent_commands.insert_one(command_doc)
+            await target_db.blocked_ips.update_one(
+                {"ip": ip},
+                {"$set": block_doc},
+                upsert=True,
+            )
+
+        cls.blocked_ips[ip] = expires_at
+        logger.info(f"Queued host-agent IP block for {ip} via agent {resolved_agent} (cmd={command_id})")
+
+        return ResponseResult(
+            action=ResponseAction.BLOCK_IP,
+            status=ResponseStatus.SUCCESS,
+            message=f"Queued IP block for {ip} on unified agent {resolved_agent}",
+            rollback_info={"command_type": "unblock_ip", "ip": ip, "agent_id": resolved_agent},
+            details={
+                "ip": ip,
+                "reason": reason,
+                "duration_hours": duration_hours,
+                "agent_id": resolved_agent,
+                "command_id": command_id,
+                "delivery": "unified_agent_command_queue",
+            },
+        )
+
     @classmethod
-    async def unblock_ip(cls, ip: str) -> ResponseResult:
-        """Unblock a previously blocked IP"""
-        firewall = cls._detect_firewall()
-        cmd = None
-        
-        try:
-            if firewall == "iptables":
-                cmd = f"sudo iptables -D INPUT -s {ip} -j DROP"
-            elif firewall == "firewalld":
-                cmd = f"sudo firewall-cmd --remove-rich-rule='rule family=ipv4 source address={ip} reject' --permanent && sudo firewall-cmd --reload"
-            elif firewall == "ufw":
-                cmd = f"sudo ufw delete deny from {ip}"
-            elif firewall == "windows":
-                cmd = f'netsh advfirewall firewall delete rule name="Block {ip}"'
-            else:
-                return ResponseResult(
-                    action=ResponseAction.UNBLOCK_IP,
-                    status=ResponseStatus.FAILED,
-                    message="No supported firewall found"
-                )
-            
-            process = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+    async def unblock_ip(cls, ip: str, agent_id: Optional[str] = None, db=None) -> ResponseResult:
+        """Route IP unblocking through the host-networked unified agent and update MongoDB block state."""
+        target_db = db if db is not None else cls._db
+        if target_db is None:
+            target_db = getattr(AgenticResponseEngine, "_db", None)
+
+        resolved_agent = await cls._resolve_target_agent_id(target_db, agent_id=agent_id)
+        now = datetime.now(timezone.utc)
+        command_id = f"cmd_unblock_{uuid.uuid4().hex[:10]}"
+
+        if target_db is not None:
+            await target_db.agent_commands.insert_one({
+                "id": command_id,
+                "command_id": command_id,
+                "agent_id": resolved_agent,
+                "command_type": "unblock_ip",
+                "params": {"ip": ip},
+                "status": "pending",
+                "created_at": now.isoformat(),
+                "source": "threat_response.FirewallManager",
+            })
+            await target_db.blocked_ips.update_one(
+                {"ip": ip},
+                {"$set": {"status": "unblocked", "unblocked_at": now.isoformat(), "unblock_command_id": command_id}},
             )
-            stdout, stderr = await process.communicate()
-            
-            if process.returncode == 0:
-                cls.blocked_ips.pop(ip, None)
-                logger.info(f"Unblocked IP {ip}")
-                return ResponseResult(
-                    action=ResponseAction.UNBLOCK_IP,
-                    status=ResponseStatus.SUCCESS,
-                    message=f"Successfully unblocked IP {ip}"
-                )
-            else:
-                return ResponseResult(
-                    action=ResponseAction.UNBLOCK_IP,
-                    status=ResponseStatus.FAILED,
-                    message=f"Failed to unblock: {stderr.decode()}"
-                )
-                
-        except Exception as e:
-            return ResponseResult(
-                action=ResponseAction.UNBLOCK_IP,
-                status=ResponseStatus.FAILED,
-                message=str(e)
-            )
-    
+
+        cls.blocked_ips.pop(ip, None)
+        logger.info(f"Queued host-agent IP unblock for {ip} via agent {resolved_agent} (cmd={command_id})")
+        return ResponseResult(
+            action=ResponseAction.UNBLOCK_IP,
+            status=ResponseStatus.SUCCESS,
+            message=f"Queued IP unblock for {ip} on unified agent {resolved_agent}",
+            details={"ip": ip, "agent_id": resolved_agent, "command_id": command_id, "delivery": "unified_agent_command_queue"},
+        )
+
     @classmethod
     async def cleanup_expired_blocks(cls):
         """Remove expired IP blocks"""

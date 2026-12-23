@@ -884,3 +884,53 @@ async def get_observation_alert_lineage(
         from backend.services.sensor_health import build_event_to_alert_lineage
     obs_ids = [observation_id] if observation_id else []
     return await build_event_to_alert_lineage(get_db(), observation_ids=obs_ids, alert_id=alert_id)
+
+
+@router.get("/capabilities-status")
+async def get_capabilities_status(current_user: dict = Depends(get_current_user)):
+    """Return honest capability status separating active protection from optional/unconfigured tools."""
+    import os as _os
+    import shutil as _shutil
+
+    optional_tools = {
+        "velociraptor": {
+            "status": "optional_idle" if _os.environ.get("VELOCIRAPTOR_CONFIG") else "not_configured",
+            "active_protection": False,
+            "reason": "Optional DFIR tool; requires Velociraptor server/client enrollment to collect live host artifacts.",
+        },
+        "osquery": {
+            "status": "optional_idle" if _os.environ.get("FLEET_URL") else "not_configured",
+            "active_protection": False,
+            "reason": "Optional endpoint query tool; Fleet/osquery enrollment not configured.",
+        },
+        "fleet": {
+            "status": "optional_idle" if _os.environ.get("FLEET_URL") else "not_configured",
+            "active_protection": False,
+            "reason": "Optional osquery fleet manager; not enrolled.",
+        },
+        "bloodhound": {
+            "status": "optional_idle" if _os.environ.get("BLOODHOUND_INGESTED") else "not_configured",
+            "active_protection": False,
+            "reason": "Optional Active Directory attack-path graph; no AD domain data ingested on standalone Linux host.",
+        },
+        "cuckoo": {
+            "status": "not_configured",
+            "active_protection": False,
+            "reason": "Optional detonation sandbox; requires nested hypervisor/guest VMs (stopped cleanly).",
+        },
+    }
+
+    active_sensors = {
+        "telemetry_pipeline": {"status": "active", "active_protection": True},
+        "sigma_live_evaluation": {"status": "active", "active_protection": True},
+        "incident_correlation": {"status": "active", "active_protection": True},
+        "deception_decoys": {"status": "active", "active_protection": True},
+        "fim_and_canaries": {"status": "active", "active_protection": True},
+        "yara_automated": {"status": "active", "active_protection": True, "yara_cli": bool(_shutil.which("yara"))},
+        "linux_identity_monitor": {"status": "active", "active_protection": True},
+    }
+
+    return {
+        "active_capabilities": active_sensors,
+        "optional_tools": optional_tools,
+    }

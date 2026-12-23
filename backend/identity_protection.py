@@ -3978,3 +3978,186 @@ def analyze_security_event(event_type: str, event_data: Dict[str, Any]) -> Optio
     engine = get_identity_protection_engine()
     threat = engine.process_event(event_type, event_data)
     return asdict(threat) if threat else None
+
+
+# =============================================================================
+# LINUX HOST IDENTITY MONITOR (UID-0, PRIVILEGE GROUPS, SSH KEYS, AUTH BURSTS)
+# =============================================================================
+
+import hashlib as _id_hashlib
+import re as _id_re
+from pathlib import Path as _IdPath
+
+_AUTH_FAIL_RE = _id_re.compile(
+    r"(Failed password|Invalid user|authentication failure).*?(?:from\s+(\d+\.\d+\.\d+\.\d+))?",
+    _id_re.IGNORECASE,
+)
+
+
+class LinuxHostIdentityMonitor:
+    """Real Linux host identity anomaly monitor (read-only inspection)."""
+
+    PRIVILEGED_GROUPS = {"sudo", "wheel", "docker", "shadow", "root"}
+
+    def __init__(
+        self,
+        passwd_path: Optional[str] = None,
+        group_path: Optional[str] = None,
+        auth_log_path: Optional[str] = None,
+        ssh_dirs: Optional[List[str]] = None,
+        expected_privileged_users: Optional[Dict[str, set]] = None,
+        auth_burst_threshold: int = 5,
+    ) -> None:
+        self.passwd_path = _IdPath(passwd_path or ("/host/etc/passwd" if _IdPath("/host/etc/passwd").exists() else "/etc/passwd"))
+        self.group_path = _IdPath(group_path or ("/host/etc/group" if _IdPath("/host/etc/group").exists() else "/etc/group"))
+        self.auth_log_path = _IdPath(auth_log_path or ("/host/var/log/auth.log" if _IdPath("/host/var/log/auth.log").exists() else "/var/log/auth.log"))
+        self.ssh_dirs = [_IdPath(d) for d in (ssh_dirs or [])]
+        self.expected_privileged_users = expected_privileged_users or {}
+        self.auth_burst_threshold = auth_burst_threshold
+        self._ssh_key_hashes: Dict[str, str] = {}
+
+    def check_uid0_accounts(self) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        if not self.passwd_path.exists():
+            return findings
+        for line in self.passwd_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) < 4:
+                continue
+            user, uid = parts[0], parts[2]
+            if uid == "0" and user != "root":
+                findings.append({
+                    "type": "unexpected_uid0_account",
+                    "severity": "critical",
+                    "user": user,
+                    "uid": 0,
+                    "mitre_technique": "T1078",
+                    "message": f"Unexpected UID-0 account detected in {self.passwd_path}: {user}",
+                })
+        return findings
+
+    def check_privilege_groups(self) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        if not self.group_path.exists():
+            return findings
+        for line in self.group_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) < 4:
+                continue
+            grp, members_raw = parts[0], parts[3]
+            if grp not in self.PRIVILEGED_GROUPS:
+                continue
+            members = {m.strip() for m in members_raw.split(",") if m.strip()}
+            if grp in self.expected_privileged_users:
+                unexpected = sorted(members - set(self.expected_privileged_users[grp]))
+                if unexpected:
+                    findings.append({
+                        "type": "privilege_group_drift",
+                        "severity": "high",
+                        "group": grp,
+                        "unexpected_members": unexpected,
+                        "mitre_technique": "T1098",
+                        "message": f"Unexpected members in privileged group {grp}: {', '.join(unexpected)}",
+                    })
+        return findings
+
+    def check_authorized_keys(self) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        for sdir in self.ssh_dirs:
+            ak = sdir / "authorized_keys"
+            if not ak.exists() or not ak.is_file():
+                continue
+            sha = _id_hashlib.sha256(ak.read_bytes()).hexdigest()
+            key = str(ak)
+            prev = self._ssh_key_hashes.get(key)
+            if prev is None:
+                self._ssh_key_hashes[key] = sha
+            elif prev != sha:
+                self._ssh_key_hashes[key] = sha
+                findings.append({
+                    "type": "ssh_authorized_keys_modified",
+                    "severity": "high",
+                    "file_path": key,
+                    "previous_sha256": prev,
+                    "new_sha256": sha,
+                    "mitre_technique": "T1098.004",
+                    "message": f"SSH authorized_keys modified: {key}",
+                })
+        return findings
+
+    def check_auth_failure_bursts(self) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        if not self.auth_log_path.exists() or not self.auth_log_path.is_file():
+            return findings
+        counts: Dict[str, int] = {}
+        try:
+            lines = self.auth_log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-2000:]
+        except OSError:
+            return findings
+        for line in lines:
+            m = _AUTH_FAIL_RE.search(line)
+            if m:
+                src_ip = m.group(2) or "local"
+                counts[src_ip] = counts.get(src_ip, 0) + 1
+        for src_ip, cnt in counts.items():
+            if cnt >= self.auth_burst_threshold:
+                findings.append({
+                    "type": "ssh_auth_failure_burst",
+                    "severity": "high" if cnt >= self.auth_burst_threshold * 2 else "medium",
+                    "source_ip": src_ip,
+                    "failure_count": cnt,
+                    "mitre_technique": "T1110",
+                    "message": f"Authentication failure burst detected from {src_ip}: {cnt} failed attempts",
+                })
+        return findings
+
+    async def run_audit(self, db=None, emit_alerts: bool = True) -> Dict[str, Any]:
+        findings = (
+            self.check_uid0_accounts()
+            + self.check_privilege_groups()
+            + self.check_authorized_keys()
+            + self.check_auth_failure_bursts()
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if emit_alerts and findings:
+            try:
+                try:
+                    from telemetry_pipeline import telemetry_pipeline
+                except ImportError:
+                    from backend.telemetry_pipeline import telemetry_pipeline
+
+                if db is not None and telemetry_pipeline._db is None:
+                    telemetry_pipeline.set_database(db)
+
+                for f in findings:
+                    await telemetry_pipeline.ingest_normalized_alert(
+                        {
+                            "source": "linux_identity_monitor",
+                            "title": f"Identity Anomaly: {f['type']}",
+                            "rule_name": f["type"],
+                            "message": f["message"],
+                            "severity": f.get("severity", "high"),
+                            "host_id": "lenovo-host",
+                            "source_ip": f.get("source_ip", ""),
+                            "file_path": f.get("file_path", ""),
+                            "mitre_technique": f.get("mitre_technique", "T1078"),
+                            "mitre_tactic": "Credential Access",
+                            "timestamp": now_iso,
+                        },
+                        evaluate_sigma=False,
+                        correlate=True,
+                    )
+            except Exception as exc:
+                logger.warning("Failed to emit Linux identity alert: %s", exc)
+        return {
+            "findings_count": len(findings),
+            "findings": findings,
+            "checked_at": now_iso,
+        }
+
+
+linux_host_identity_monitor = LinuxHostIdentityMonitor()

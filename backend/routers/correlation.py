@@ -175,3 +175,43 @@ async def update_correlation_settings(
         "message": "Settings updated",
         "auto_correlate_enabled": correlation_engine.auto_correlate_enabled
     }
+
+
+@router.get("/incidents")
+async def get_correlated_incidents(limit: int = 50, current_user: dict = Depends(get_current_user)):
+    """List persisted correlated incidents from MongoDB."""
+    db = get_db()
+    incidents = []
+    if db is not None:
+        incidents = await db.incidents.find({}, {"_id": 0}).sort("updated_at", -1).to_list(limit)
+    return {"incidents": incidents, "count": len(incidents)}
+
+
+@router.post("/incidents/correlate")
+async def trigger_incident_correlation(
+    window_minutes: int = 30,
+    current_user: dict = Depends(check_permission("write")),
+):
+    """Run alert+threat correlation and persist resulting incidents."""
+    db = get_db()
+    incidents = await correlation_engine.correlate_alerts_to_incidents(db, window_minutes=window_minutes)
+    return {"incidents": incidents, "count": len(incidents)}
+
+
+incidents_router = APIRouter(prefix="/incidents", tags=["Incidents"])
+
+
+@incidents_router.get("")
+@incidents_router.get("/")
+async def list_incidents(limit: int = 50, current_user: dict = Depends(get_current_user)):
+    """List correlated security incidents."""
+    return await get_correlated_incidents(limit=limit, current_user=current_user)
+
+
+@incidents_router.post("/correlate")
+async def correlate_incidents(
+    window_minutes: int = 30,
+    current_user: dict = Depends(check_permission("write")),
+):
+    """Trigger incident correlation across alerts and threats."""
+    return await trigger_incident_correlation(window_minutes=window_minutes, current_user=current_user)
