@@ -358,42 +358,98 @@ async def log_test_security_event(current_user: dict = Depends(get_current_user)
     
     return {"success": result, "message": "Test event logged" if result else "Failed to log event"}
 
+# Elasticsearch 8.x rejects the compatibility media type sent by the elasticsearch-py
+# 9.x client ("Accept version must be either version 8 or 7, but found 9"), and
+# elastic_transport's ListApiResponse is not JSON-serialisable by FastAPI (it encodes
+# as {}). Talk to Elasticsearch over plain HTTP with version-neutral JSON headers so
+# index listing and search work against both ES 8.x and 9.x without an image rebuild.
+_ES_JSON_HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+async def _elasticsearch_http_request(
+    method: str,
+    es_url: str,
+    path: str,
+    api_key: Optional[str] = None,
+    json_body: Optional[dict] = None,
+    params: Optional[dict] = None,
+    timeout: float = 15.0,
+):
+    """Plain-HTTP Elasticsearch request compatible with ES 7.x/8.x/9.x. Returns parsed JSON."""
+    import httpx
+
+    headers = dict(_ES_JSON_HEADERS)
+    if api_key:
+        headers["Authorization"] = f"ApiKey {api_key}"
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.request(
+            method,
+            es_url.rstrip("/") + path,
+            headers=headers,
+            json=json_body,
+            params=params,
+        )
+    if resp.status_code >= 400:
+        detail = resp.text[:500]
+        raise HTTPException(
+            status_code=502,
+            detail=f"Elasticsearch returned HTTP {resp.status_code}: {detail}",
+        )
+    try:
+        return resp.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Elasticsearch returned a non-JSON response")
+
+
+def _safe_es_index_expression(index: str) -> str:
+    """Validate an index / index-pattern expression used in the request path."""
+    import re
+
+    expr = (index or "").strip()
+    if not expr or not re.fullmatch(r"[A-Za-z0-9_.*,:+\-]+", expr) or ".." in expr:
+        raise HTTPException(status_code=400, detail="Invalid Elasticsearch index expression")
+    return expr
+
+
 @router.get("/elasticsearch/indices")
 async def get_elasticsearch_indices(current_user: dict = Depends(get_current_user)):
-    """Get Elasticsearch indices"""
+    """Get Elasticsearch indices (works with ES 8.x and 9.x)."""
     es_url, es_api_key = await _resolve_elasticsearch_connection()
     if not es_url:
         raise HTTPException(status_code=400, detail="Elasticsearch not configured")
-    
+
     try:
-        from elasticsearch import AsyncElasticsearch
-        es_client = AsyncElasticsearch(
-            [es_url],
-            api_key=es_api_key
+        indices = await _elasticsearch_http_request(
+            "GET", es_url, "/_cat/indices", api_key=es_api_key,
+            params={"format": "json", "s": "index"},
         )
-        indices = await es_client.cat.indices(format="json")
-        await es_client.close()
-        return {"indices": indices}
+        if not isinstance(indices, list):
+            indices = []
+        indices = [dict(i) for i in indices if isinstance(i, dict)]
+        return {"indices": indices, "count": len(indices), "elasticsearch_url": es_url}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Elasticsearch indices error: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=502, detail=f"Elasticsearch unreachable: {e.__class__.__name__}")
 
 @router.post("/elasticsearch/search")
 async def search_elasticsearch(index: str, query: dict, current_user: dict = Depends(get_current_user)):
-    """Search Elasticsearch"""
+    """Search Elasticsearch (works with ES 8.x and 9.x)."""
     es_url, es_api_key = await _resolve_elasticsearch_connection()
     if not es_url:
         raise HTTPException(status_code=400, detail="Elasticsearch not configured")
-    
+    index_expr = _safe_es_index_expression(index)
+
     try:
-        from elasticsearch import AsyncElasticsearch
-        es_client = AsyncElasticsearch(
-            [es_url],
-            api_key=es_api_key
+        results = await _elasticsearch_http_request(
+            "POST", es_url, f"/{index_expr}/_search", api_key=es_api_key, json_body=query or {"query": {"match_all": {}}},
         )
-        results = await es_client.search(index=index, body=query)
-        await es_client.close()
-        return results
+        if isinstance(results, dict):
+            return dict(results)
+        return {"results": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Elasticsearch search error: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=502, detail=f"Elasticsearch unreachable: {e.__class__.__name__}")

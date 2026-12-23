@@ -119,17 +119,36 @@ async def update_vpn_config(
     """Update editable VPN configuration"""
     return await vpn_manager.update_config(request.model_dump(exclude_none=True))
 
+_PEER_SECRET_FIELDS = ("private_key", "preshared_key")
+
+
+def _strip_peer_secrets(peers: list) -> list:
+    """Never return peer private/preshared keys from peer listings."""
+    return [{k: v for k, v in dict(peer).items() if k not in _PEER_SECRET_FIELDS} for peer in peers]
+
+
 @router.get("/peers")
 async def get_peers(auth: dict = Depends(get_vpn_identity)):
-    """Get VPN peers"""
-    peers = vpn_manager.get_peers()
+    """Get VPN peers (backend registry merged with live WireGuard peers)"""
+    merged = vpn_manager.get_peers_with_live()
+    peers = merged["peers"]
     if auth.get("type") == "authenticated":
+        # Agents only ever see their own registry peer; live interface peers are
+        # only exposed to dashboard users.
         agent_id = auth.get("agent_id")
         peers = [
             peer for peer in peers
-            if peer.get("peer_id") == agent_id or peer.get("name") == agent_id
+            if not peer.get("managed_externally")
+            and (peer.get("peer_id") == agent_id or peer.get("name") == agent_id)
         ]
-    return {"peers": peers, "count": len(peers)}
+        return {"peers": _strip_peer_secrets(peers), "count": len(peers)}
+    return {
+        "peers": _strip_peer_secrets(peers),
+        "count": len(peers),
+        "registry_count": merged["registry_count"],
+        "live_count": merged["live_count"],
+        "peers_source": merged["peers_source"],
+    }
 
 @router.post("/peers")
 async def add_peer(request: AddPeerRequest, auth: dict = Depends(get_vpn_identity)):

@@ -520,6 +520,75 @@ PersistentKeepalive = 25
         return {"peers_count": len(self.peers), "peers_source": "backend_registry", "wireguard_running": None}
 
 
+    def _live_wireguard_peer_details(self) -> List[Dict[str, Any]]:
+        """Read-only list of peers configured on the live WireGuard interface.
+
+        Uses 'wg show <iface> dump' (inside the seraph-wireguard container when the
+        WireGuard lifecycle is managed externally, otherwise locally). Only non-secret
+        fields are returned: the interface private key (dump line 1) and each peer's
+        preshared key are never included.
+        """
+        iface = self.interface or "wg0"
+        commands = []
+        if config.vpn_managed_externally:
+            commands.append(["docker", "exec", "seraph-wireguard", "wg", "show", iface, "dump"])
+        commands.append(["wg", "show", iface, "dump"])
+        if not config.vpn_managed_externally:
+            commands.append(["docker", "exec", "seraph-wireguard", "wg", "show", iface, "dump"])
+        for cmd in commands:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            except Exception:
+                continue
+            if proc.returncode != 0:
+                continue
+            return self._parse_wg_dump_peers(proc.stdout or "")
+        return []
+
+    @staticmethod
+    def _parse_wg_dump_peers(dump: str) -> List[Dict[str, Any]]:
+        peers: List[Dict[str, Any]] = []
+        lines = [ln for ln in (dump or "").splitlines() if ln.strip()]
+        # First line describes the interface (private key, public key, port, fwmark).
+        for idx, line in enumerate(lines[1:], start=1):
+            cols = line.rstrip("\n").split("\t")
+            if len(cols) < 8:
+                continue
+            public_key = cols[0].strip()
+            endpoint = cols[2].strip()
+            allowed_ips = cols[3].strip()
+            try:
+                handshake = int(cols[4].strip() or 0)
+            except ValueError:
+                handshake = 0
+            try:
+                rx = int(cols[5].strip() or 0)
+            except ValueError:
+                rx = 0
+            try:
+                tx = int(cols[6].strip() or 0)
+            except ValueError:
+                tx = 0
+            first_ip = allowed_ips.split(",")[0].split("/")[0] if allowed_ips else ""
+            peers.append({
+                "peer_id": f"wg-live-{idx}",
+                "name": f"wg peer {first_ip}" if first_ip else f"wg peer {idx}",
+                "public_key": public_key,
+                "endpoint": None if endpoint in {"", "(none)"} else endpoint,
+                "allowed_ips": allowed_ips,
+                "latest_handshake": handshake,
+                "last_handshake": (
+                    datetime.fromtimestamp(handshake, tz=timezone.utc).isoformat() if handshake > 0 else None
+                ),
+                "transfer_rx": rx,
+                "transfer_tx": tx,
+                "status": "active",
+                "source": "wg_show_live",
+                "managed_externally": True,
+                "read_only": True,
+            })
+        return peers
+
     async def get_status(self) -> Dict[str, Any]:
         """Get WireGuard server status"""
         if config.vpn_managed_externally:
@@ -803,6 +872,36 @@ class VPNManager:
     def get_peers(self) -> List[Dict]:
         """Get all peers"""
         return [asdict(p) for p in self.server.peers.values()]
+
+    def get_peers_with_live(self) -> Dict[str, Any]:
+        """Registry peers merged with live WireGuard peers (read-only, non-secret fields).
+
+        The backend registry is empty when WireGuard is managed by the external
+        seraph-wireguard container, so /vpn/peers used to report 0 while
+        /vpn/status reported the live peers_count. Live peers already present in the
+        registry (same public key) are not duplicated.
+        """
+        registry = [asdict(p) for p in self.server.peers.values()]
+        known_keys = {p.get("public_key") for p in registry if p.get("public_key")}
+        live = []
+        try:
+            live = self.server._live_wireguard_peer_details()
+        except Exception as exc:
+            logger.debug("Live WireGuard peer discovery failed: %s", exc.__class__.__name__)
+        merged = list(registry)
+        live_added = 0
+        for peer in live:
+            if peer.get("public_key") and peer.get("public_key") in known_keys:
+                continue
+            merged.append(peer)
+            live_added += 1
+        return {
+            "peers": merged,
+            "registry_count": len(registry),
+            "live_count": len(live),
+            "live_added": live_added,
+            "peers_source": "registry+wg_show_live" if live_added else "backend_registry",
+        }
 
 
 # Global instance

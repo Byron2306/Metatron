@@ -325,33 +325,35 @@ def test_es_resolver_prefers_saved_settings(es_env):
 
 
 def test_es_indices_and_search_use_env_fallback(es_env):
+    # PR31: /indices and /search now use plain HTTP (httpx) with version-neutral JSON
+    # headers instead of the elasticsearch-py 9.x client, which ES 8.x rejects.
+    import httpx
+
     used = []
 
-    class _Cat:
-        async def indices(self, format="json"):
-            return [{"index": "seraph-events", "docs.count": "3"}]
+    def handler(request):
+        used.append(str(request.url.host))
+        assert request.headers["accept"] == "application/json"
+        if request.url.path == "/_cat/indices":
+            return httpx.Response(200, json=[{"index": "seraph-events", "docs.count": "3"}])
+        if request.url.path.endswith("/_search"):
+            return httpx.Response(200, json={"hits": {"total": {"value": 1}}})
+        return httpx.Response(404, json={})
 
-    class _Client:
-        def __init__(self, hosts, api_key=None):
-            used.append(hosts[0])
-            self.cat = _Cat()
+    real_client = httpx.AsyncClient
 
-        async def search(self, index, body):
-            return {"hits": {"total": {"value": 1}}}
+    def fake_client(*a, **k):
+        k["transport"] = httpx.MockTransport(handler)
+        return real_client(*a, **k)
 
-        async def close(self):
-            pass
-
-    fake_es = _types.ModuleType("elasticsearch")
-    fake_es.AsyncElasticsearch = _Client
-    es_env.monkeypatch.setitem(sys.modules, "elasticsearch", fake_es)
+    es_env.monkeypatch.setattr(httpx, "AsyncClient", fake_client)
 
     r1 = es_env.client.get("/api/settings/elasticsearch/indices")
     assert r1.status_code == 200, r1.text
     assert r1.json()["indices"][0]["index"] == "seraph-events"
     r2 = es_env.client.post("/api/settings/elasticsearch/search?index=seraph-events", json={"query": {"match_all": {}}})
     assert r2.status_code == 200, r2.text
-    assert used == ["http://es-from-env:9200", "http://es-from-env:9200"]
+    assert used == ["es-from-env", "es-from-env"]
 
 
 def test_es_log_test_event_uses_env_fallback(es_env):
