@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-WT="/data/byron/metatron-seraph-phase3-wt"
-BASE_SHA="f322e66ffeb25d47ff72a76ec3780fb48a198d11"
-PY="/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/.." && pwd))"
+cd "$REPO_DIR"
 
-cd "$WT"
+# Python resolution: PYTHON_BIN override -> repo .venv -> EdgeK-BEAST .venv -> python3
+if [ -n "${PYTHON_BIN:-}" ] && [ -x "${PYTHON_BIN}" ]; then
+  PY="$PYTHON_BIN"
+elif [ -x "$REPO_DIR/.venv/bin/python" ]; then
+  PY="$REPO_DIR/.venv/bin/python"
+elif [ -x "/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python" ]; then
+  PY="/data/byron/dio-wsl-restored-20261015/home/byron/GitHub/EdgeK-BEAST/.venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+export PYTHONDONTWRITEBYTECODE=1
+BASE_SHA="f322e66ffeb25d47ff72a76ec3780fb48a198d11"
+
 echo "================================================================"
 echo "SERAPH PHASE 3 (MESH, KERNEL & SUPPLY CHAIN) FULL RECEIPTS"
 echo "================================================================"
-echo "Worktree : $WT"
+echo "Repo     : $REPO_DIR"
+echo "Python   : $PY"
 echo "Branch   : $(git rev-parse --abbrev-ref HEAD)"
 echo "Commit   : $(git rev-parse HEAD)"
 echo "Base     : $BASE_SHA"

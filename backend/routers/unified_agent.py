@@ -335,13 +335,26 @@ def _evaluate_agent_config_drift(
     eff_reported_sha = reported_sha256 or (_compute_config_sha256(reported_config) if reported_config else None)
     if eff_expected_sha and eff_reported_sha and eff_expected_sha != eff_reported_sha:
         drift_fields.append("config_sha256")
-    if isinstance(expected_config, dict) and isinstance(reported_config, dict):
+    config_compared = isinstance(expected_config, dict) and isinstance(reported_config, dict)
+    if config_compared:
         all_keys = sorted(set(expected_config.keys()) | set(reported_config.keys()))
         for k in all_keys:
             if expected_config.get(k) != reported_config.get(k):
                 drift_fields.append(f"config.{k}")
+    # Q119: a comparison is only verified when the agent actually reported a
+    # measurement AND a baseline existed to compare it against. Otherwise the
+    # result is unknown (None), never an implicit "in sync".
+    reported_measurement = bool(reported_version) or bool(reported_sha256) or isinstance(reported_config, dict)
+    baseline_compared = (
+        bool(expected_version and reported_version)
+        or bool(eff_expected_sha and eff_reported_sha)
+        or config_compared
+    )
+    comparison_verified = bool(reported_measurement and baseline_compared)
     return {
-        "drift_detected": bool(drift_fields),
+        "drift_detected": bool(drift_fields) if comparison_verified else None,
+        "comparison_verified": comparison_verified,
+        "measurement_reported": bool(reported_measurement),
         "drift_fields": drift_fields,
         "expected_config_version": expected_version,
         "reported_config_version": reported_version,
@@ -1142,6 +1155,9 @@ async def register_agent(
         "drift_fields": [],
         "status": "online",
         "registered_at": datetime.now(timezone.utc).isoformat(),
+        # Q119: registration is not a heartbeat; drift stays NEVER_REPORTED until
+        # the first authenticated heartbeat is accepted.
+        "heartbeat_received": False,
         "last_heartbeat": datetime.now(timezone.utc).isoformat(),
         "threat_count": 0,
         "alerts_count": 0,
@@ -1224,6 +1240,15 @@ async def agent_heartbeat(
         "last_ip": auth['ip'],
         "drift_detected": drift_info["drift_detected"],
         "drift_fields": drift_info["drift_fields"],
+        # Q119: record that a real heartbeat arrived and whether it carried a
+        # verifiable config measurement (registration alone never sets these).
+        "heartbeat_reported_at": datetime.now(timezone.utc).isoformat(),
+        "heartbeat_received": True,
+        "heartbeat_count": int(agent.get("heartbeat_count") or 0) + 1,
+        "config_measurement_reported": bool(drift_info["measurement_reported"]),
+        "drift_comparison_verified": bool(drift_info["comparison_verified"]),
+        "reported_config_version": drift_info["reported_config_version"],
+        "reported_config_sha256": drift_info["reported_config_sha256"],
         **({"config_version": heartbeat.config_version} if heartbeat.config_version else {}),
         **({"config_sha256": heartbeat.config_sha256} if heartbeat.config_sha256 else {}),
         **({"node_id": heartbeat.node_id} if heartbeat.node_id else {}),
@@ -1472,31 +1497,117 @@ async def list_unified_agents(
 
 
 
+DRIFT_STATES = ("IN_SYNC", "DRIFTED", "STALE", "UNKNOWN", "NEVER_REPORTED")
+
+
+def _drift_stale_seconds() -> int:
+    try:
+        value = int(os.environ.get("SERAPH_DRIFT_STALE_SECONDS", "300"))
+    except (TypeError, ValueError):
+        value = 300
+    return max(1, value)
+
+
+def _parse_iso_utc(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def classify_agent_drift(agent: Dict[str, Any], now: datetime, stale_seconds: int) -> Dict[str, Any]:
+    """Q119: classify one agent into exactly one truthful drift state.
+
+    NEVER_REPORTED : no heartbeat has ever been accepted from this agent.
+    STALE          : the last accepted heartbeat is older than stale_seconds.
+    DRIFTED        : fresh heartbeat and a verified comparison found drift.
+    IN_SYNC        : fresh heartbeat, config measurement reported, and a verified
+                     comparison against the expected baseline found no drift.
+    UNKNOWN        : fresh heartbeat but no config measurement / no verified comparison.
+    """
+    reported_at = _parse_iso_utc(agent.get("heartbeat_reported_at"))
+    legacy = False
+    if reported_at is None and agent.get("heartbeat_received") is False:
+        return {"drift_state": "NEVER_REPORTED", "reason": "registered_but_no_heartbeat_received", "age_seconds": None}
+    if reported_at is None and not agent.get("heartbeat_reported_at"):
+        # Legacy records predate heartbeat_reported_at; fall back to last_heartbeat,
+        # but only trust it as a sync signal when a measurement was recorded.
+        reported_at = _parse_iso_utc(agent.get("last_heartbeat"))
+        legacy = reported_at is not None
+    if reported_at is None:
+        return {"drift_state": "NEVER_REPORTED", "reason": "no_heartbeat_received", "age_seconds": None}
+
+    age = (now - reported_at).total_seconds()
+    if age > stale_seconds:
+        return {"drift_state": "STALE", "reason": "last_heartbeat_older_than_threshold", "age_seconds": int(age)}
+
+    drift_flag = agent.get("drift_detected")
+    if legacy:
+        measurement = bool(agent.get("config_measurement_reported"))
+        verified = bool(agent.get("drift_comparison_verified"))
+    else:
+        measurement = agent.get("config_measurement_reported") is True
+        verified = agent.get("drift_comparison_verified") is True
+
+    if drift_flag is True:
+        return {"drift_state": "DRIFTED", "reason": "verified_config_drift", "age_seconds": int(age)}
+    if drift_flag is False and measurement and verified:
+        return {"drift_state": "IN_SYNC", "reason": "fresh_verified_measurement_matches_baseline", "age_seconds": int(age)}
+    reason = "config_measurement_absent" if not measurement else "comparison_unverified_or_drift_flag_missing"
+    return {"drift_state": "UNKNOWN", "reason": reason, "age_seconds": int(age)}
+
+
 @router.get("/agents/drift")
 async def get_agents_config_drift():
-    """Wazuh-style fleet configuration drift summary across enrolled agents."""
+    """Wazuh-style fleet configuration drift summary with truthful five-state classification (Q119)."""
     agents = await db.unified_agents.find({}, {"_id": 0, "auth_token_sha256": 0}).to_list(1000)
+    stale_seconds = _drift_stale_seconds()
+    now = datetime.now(timezone.utc)
+    counts = {state: 0 for state in DRIFT_STATES}
+    classified = []
     drifted = []
-    in_sync = 0
     for a in agents:
-        if a.get("drift_detected"):
-            drifted.append({
-                "agent_id": a.get("agent_id"),
-                "hostname": a.get("hostname"),
-                "config_version": a.get("config_version"),
-                "expected_config_version": a.get("expected_config_version"),
-                "config_sha256": a.get("config_sha256"),
-                "expected_config_sha256": a.get("expected_config_sha256"),
-                "drift_fields": a.get("drift_fields", []),
-                "last_heartbeat": a.get("last_heartbeat"),
-            })
-        else:
-            in_sync += 1
+        result = classify_agent_drift(a, now, stale_seconds)
+        state = result["drift_state"]
+        counts[state] += 1
+        entry = {
+            "agent_id": a.get("agent_id"),
+            "hostname": a.get("hostname"),
+            "drift_state": state,
+            "reason": result["reason"],
+            "heartbeat_age_seconds": result["age_seconds"],
+            "config_version": a.get("config_version"),
+            "expected_config_version": a.get("expected_config_version"),
+            "config_sha256": a.get("config_sha256"),
+            "expected_config_sha256": a.get("expected_config_sha256"),
+            "reported_config_sha256": a.get("reported_config_sha256"),
+            "drift_detected": a.get("drift_detected"),
+            "config_measurement_reported": a.get("config_measurement_reported"),
+            "drift_comparison_verified": a.get("drift_comparison_verified"),
+            "drift_fields": a.get("drift_fields", []),
+            "last_heartbeat": a.get("last_heartbeat"),
+            "heartbeat_reported_at": a.get("heartbeat_reported_at"),
+        }
+        classified.append(entry)
+        if state == "DRIFTED":
+            drifted.append(entry)
     return {
         "total_agents": len(agents),
-        "in_sync_count": in_sync,
-        "drifted_count": len(drifted),
+        "in_sync_count": counts["IN_SYNC"],
+        "drifted_count": counts["DRIFTED"],
+        "stale_count": counts["STALE"],
+        "unknown_count": counts["UNKNOWN"],
+        "never_reported_count": counts["NEVER_REPORTED"],
+        "stale_threshold_seconds": stale_seconds,
+        "status_breakdown": dict(counts),
+        "agents": classified,
         "drifted_agents": drifted,
+        "generated_at": now.isoformat(),
     }
 
 @router.get("/agents/{agent_id}")
