@@ -2,7 +2,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 from typing import Optional, List, Dict, Any, Set
 import asyncio
-from routers.dependencies import get_db
+from routers.dependencies import get_db, get_current_user, check_permission
 from backend.services.world_model import WorldModelService
 from backend.services.governance_epoch import get_governance_epoch_service
 try:
@@ -12,7 +12,7 @@ except Exception:
 
 from backend.services.vns import vns
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 try:
     from bson import ObjectId  # type: ignore

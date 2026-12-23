@@ -19,7 +19,7 @@ router = APIRouter(prefix="/swarm", tags=["Swarm Management"])
 
 # Default server URL embedded in the Windows batch installer.
 # Kept as a constant so it only needs to be updated in one place.
-_BAT_DEFAULT_SERVER_URL = "http://165.22.41.184:8001"
+_BAT_DEFAULT_SERVER_URL = "http://127.0.0.1:8001"
 
 SWARM_CONTROL_PLANE_CONTRACT_VERSION = "2026-03-07.1"
 
@@ -620,7 +620,7 @@ async def download_agent(platform: str, request: Request, server_url: Optional[s
         # In production, nginx sets the Host header correctly so
         # request.base_url reflects the actual public address of the Droplet.
         if not server_url:
-            base = request.base_url          # e.g. http://165.22.41.184:8001/
+            base = request.base_url          # e.g. http://127.0.0.1:8001/
             server_url = str(base).rstrip("/")
 
         with open(batch_path, "r", encoding="utf-8") as fh:
@@ -706,7 +706,7 @@ class VPNConfigRequest(BaseModel):
 
 
 @router.get("/vpn/server-config")
-async def get_vpn_server_config():
+async def get_vpn_server_config(current_user: dict = Depends(get_current_user)):
     """
     Get VPN server configuration for agents.
     Returns server public key and endpoint for split-tunnel VPN setup.
@@ -750,7 +750,7 @@ async def get_vpn_server_config():
 
 
 @router.post("/vpn/register-agent")
-async def register_vpn_agent(request: VPNConfigRequest):
+async def register_vpn_agent(request: VPNConfigRequest, current_user: dict = Depends(check_permission("write"))):
     """
     Register an agent for VPN access.
     Agent provides its public key, server assigns an IP.

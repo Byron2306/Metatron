@@ -64,11 +64,15 @@ correlation_engine.set_database(db)
 correlation_engine.set_threat_intel(threat_intel)
 edr_manager.set_database(db)
 
-# Create FastAPI app
+# Create FastAPI app (OpenAPI/Swagger docs gated behind SERAPH_EXPOSE_DOCS=true)
+_expose_docs = os.environ.get("SERAPH_EXPOSE_DOCS", "false").strip().lower() in {"1", "true", "yes", "on"}
 app = FastAPI(
     title="Anti-AI Defense System API",
     description="Comprehensive agentic cybersecurity platform for detecting and responding to AI-powered threats",
-    version="3.0.0"
+    version="3.0.0",
+    docs_url="/docs" if _expose_docs else None,
+    redoc_url="/redoc" if _expose_docs else None,
+    openapi_url="/openapi.json" if _expose_docs else None,
 )
 
 FRONTEND_BUILD_DIR = ROOT_DIR.parent / "frontend" / "build"
@@ -79,7 +83,6 @@ if (FRONTEND_BUILD_DIR / "static").exists():
 def _resolve_cors_origins() -> List[str]:
     raw = os.environ.get(
         "CORS_ORIGINS",
-        "http://165.22.41.184,http://165.22.41.184:3000,"
         "http://localhost:3000,http://127.0.0.1:3000,"
         "http://localhost:5000,http://127.0.0.1:5000",
     )
@@ -89,7 +92,7 @@ def _resolve_cors_origins() -> List[str]:
     if prod_like and (not origins or "*" in origins):
         raise RuntimeError("CORS_ORIGINS must be explicit in production/strict mode; wildcard is not allowed.")
 
-    return origins or ["http://165.22.41.184", "http://localhost:3000"]
+    return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 
 # Configure CORS
@@ -103,6 +106,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 logger.info(f"CORS configured with {len(cors_origins)} origin(s); credentials={'enabled' if allow_credentials else 'disabled'}")
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").strip().lower()
+    if request.url.scheme == "https" or forwarded_proto == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 # Import all routers
 from routers.auth import router as auth_router, users_router
@@ -578,7 +594,7 @@ async def startup():
     # Start Agent Deployment Service
     try:
         from services.agent_deployment import start_deployment_service
-        api_url = os.environ.get('API_URL', 'http://165.22.41.184:8001')
+        api_url = os.environ.get('API_URL', 'http://127.0.0.1:8001')
         await start_deployment_service(db, api_url)
         logger.info("Agent Deployment Service started successfully")
     except Exception as e:

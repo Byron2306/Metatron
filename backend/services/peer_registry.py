@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import json
 import logging
 import uuid
@@ -91,15 +92,35 @@ class PeerRegistryService:
         except Exception as e:
             logger.error(f"PHASE IV: Failed to load peer registry: {e}")
 
+    def _fallback_registry_path(self) -> str:
+        state_dir = os.environ.get("SERAPH_STATE_DIR", "").strip() or "/tmp/seraph-state"
+        return str(Path(state_dir) / "peer_registry.json")
+
     def _save_registry(self):
-        """Save identities to disk."""
-        try:
-            os.makedirs(os.path.dirname(self.registry_path), exist_ok=True)
-            with open(self.registry_path, "w") as f:
-                # Store as a list of dicts
-                json.dump([p.model_dump() for p in self._peers.values()], f, default=str, indent=2)
-        except Exception as e:
-            logger.error(f"PHASE IV: Failed to save peer registry: {e}")
+        """Save identities to disk, falling back to a writable state dir on read-only mounts."""
+        payload = [p.model_dump() for p in self._peers.values()]
+        for attempt_path in (self.registry_path, self._fallback_registry_path()):
+            try:
+                parent = os.path.dirname(attempt_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(attempt_path, "w") as f:
+                    json.dump(payload, f, default=str, indent=2)
+                if attempt_path != self.registry_path:
+                    logger.warning(
+                        "PHASE IV: Primary peer registry path %s is not writable; using %s",
+                        self.registry_path,
+                        attempt_path,
+                    )
+                    self.registry_path = attempt_path
+                return
+            except OSError as e:
+                if attempt_path == self.registry_path:
+                    continue
+                logger.error(f"PHASE IV: Failed to save peer registry: {e}")
+            except Exception as e:
+                logger.error(f"PHASE IV: Failed to save peer registry: {e}")
+                return
 
 # Global singleton
 peer_registry = PeerRegistryService()

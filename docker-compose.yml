@@ -75,9 +75,12 @@ services:
       - PYTHONPATH=/app/backend:/app
       - INTEGRATION_API_KEY=${INTEGRATION_API_KEY:-dev-integration-key-change-me}
       - JWT_SECRET=${JWT_SECRET:-your-super-secret-jwt-key-change-in-production}
-      - REMOTE_ADMIN_ONLY=${REMOTE_ADMIN_ONLY:-false}
+      - REMOTE_ADMIN_ONLY=${REMOTE_ADMIN_ONLY:-true}
+      - SERAPH_OPEN_RBAC=${SERAPH_OPEN_RBAC:-false}
+      - SERAPH_EXPOSE_DOCS=${SERAPH_EXPOSE_DOCS:-false}
+      - DOCKER_HOST=${DOCKER_HOST:-}
       - REMOTE_ADMIN_EMAILS=${REMOTE_ADMIN_EMAILS:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://165.22.41.184,http://165.22.41.184:3000,http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,http://127.0.0.1:5000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5000,http://127.0.0.1:5000}
       - VPN_SERVER_ENDPOINT=${VPN_SERVER_ENDPOINT:-vpn.yourdomain.com}
       - ELASTICSEARCH_URL=${ELASTICSEARCH_URL:-}
       - ELASTICSEARCH_USERNAME=${ELASTICSEARCH_USERNAME:-}
@@ -262,7 +265,7 @@ services:
       - cluster.routing.allocation.disk.watermark.flood_stage=99%
       - ES_JAVA_OPTS=-Xms256m -Xmx256m
     ports:
-      - "9201:9200"
+      - "${BIND_ES_HOST:-127.0.0.1}:9201:9200"
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     networks:
@@ -288,7 +291,7 @@ services:
     environment:
       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
     ports:
-      - "5601:5601"
+      - "${BIND_KIBANA_HOST:-127.0.0.1}:5601:5601"
     depends_on:
       elasticsearch:
         condition: service_healthy
@@ -362,7 +365,7 @@ services:
     restart: "no"
     command: ["server", "--listen", "0.0.0.0:4954"]
     ports:
-      - "4954:4954"
+      - "${BIND_TRIVY_HOST:-127.0.0.1}:4954:4954"
     volumes:
       - trivy_cache:/root/.cache/trivy
     networks:
@@ -918,8 +921,8 @@ services:
     privileged: true
     command: api
     ports:
-      - "8090:1337"
-      - "2042:2042"
+      - "${BIND_CUCKOO_HOST:-127.0.0.1}:8090:1337"
+      - "${BIND_CUCKOO_HOST:-127.0.0.1}:2042:2042"
     environment:
       - CUCKOO_API_HOST=0.0.0.0
       - MONGO_HOST=mongodb
@@ -953,7 +956,7 @@ services:
     restart: unless-stopped
     command: web
     ports:
-      - "8080:8080"
+      - "${BIND_CUCKOO_HOST:-127.0.0.1}:8080:8080"
     environment:
       - CUCKOO_API=http://cuckoo:1337
       - MONGO_HOST=mongodb
@@ -1113,7 +1116,9 @@ services:
       - REMOTE_SERVER_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
       - METATRON_BACKEND_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
       - METATRON_SERVER_URL=${SERAPH_BACKEND_URL:-http://127.0.0.1:8001}
-      - SERAPH_LOCAL_ENROLL_ENABLED=${SERAPH_LOCAL_ENROLL_ENABLED:-true}
+      - SERAPH_LOCAL_ENROLL_ENABLED=${SERAPH_LOCAL_ENROLL_ENABLED:-false}
+      - SERAPH_UI_HOST=${SERAPH_UI_HOST:-127.0.0.1}
+      - SERAPH_UI_TOKEN=${SERAPH_UI_TOKEN:-}
       - SERAPH_PUBLIC_URL=${SERAPH_PUBLIC_URL:-https://devious-viability-linked.ngrok-free.dev}
       - INTEGRATION_API_KEY=${INTEGRATION_API_KEY:-dev-integration-key-change-me}
       - MONGO_URL=mongodb://127.0.0.1:27017
@@ -1225,6 +1230,29 @@ networks:
 # ==========================================================================
 # Volumes
 # ==========================================================================
+  # Read-only Docker socket proxy for hardened deployments (use DOCKER_HOST=tcp://docker-socket-proxy:2375)
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: seraph-docker-socket-proxy
+    restart: unless-stopped
+    profiles: ["hardened"]
+    environment:
+      - CONTAINERS=1
+      - IMAGES=1
+      - INFO=1
+      - VERSION=1
+      - POST=0
+      - EXEC=0
+      - VOLUMES=0
+      - AUTH=0
+      - SECRETS=0
+      - SWARM=0
+      - SYSTEM=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - seraph-network
+
 volumes:
   mongodb_data:
     driver: local

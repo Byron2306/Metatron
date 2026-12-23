@@ -49,7 +49,7 @@ try:
 except Exception:
     get_disinfo_engine = None
 
-router = APIRouter(prefix="/deception", tags=["Deception Engine"])
+router = APIRouter(prefix="/deception", tags=["Deception Engine"], dependencies=[Depends(get_current_user)])
 
 def _severity_to_risk(severity: str) -> int:
     s = str(severity or "").lower().strip()
@@ -969,21 +969,21 @@ async def get_events_summary():
 # BLOCKLIST/ALLOWLIST
 # =============================================================================
 
-@router.post("/allowlist/add")
+@router.post("/allowlist/add", dependencies=[Depends(check_permission("write"))])
 async def add_to_allowlist(request: IPRequest):
     """Add IP to allowlist"""
     success = deception_engine.add_to_allowlist(request.ip)
     return {"success": success, "ip": request.ip, "action": "allowlisted"}
 
 
-@router.post("/blocklist/add")
+@router.post("/blocklist/add", dependencies=[Depends(check_permission("write"))])
 async def add_to_blocklist(request: IPRequest):
     """Add IP to blocklist"""
     success = deception_engine.add_to_blocklist(request.ip)
     return {"success": success, "ip": request.ip, "action": "blocklisted"}
 
 
-@router.post("/blocklist/remove")
+@router.post("/blocklist/remove", dependencies=[Depends(check_permission("write"))])
 async def remove_from_blocklist(request: IPRequest):
     """Remove IP from blocklist"""
     success = deception_engine.remove_from_blocklist(request.ip)

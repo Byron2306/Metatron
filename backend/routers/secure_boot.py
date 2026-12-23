@@ -20,7 +20,8 @@ Version: 1.0.0
 
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, Query, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Query, BackgroundTasks, Depends
+from .dependencies import get_current_user, check_permission
 from pydantic import BaseModel, Field
 import asyncio
 import logging
@@ -39,7 +40,7 @@ from secure_boot_verification import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/secure-boot", tags=["Secure Boot Verification"])
+router = APIRouter(prefix="/api/v1/secure-boot", tags=["Secure Boot Verification"], dependencies=[Depends(get_current_user)])
 
 
 # =============================================================================

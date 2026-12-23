@@ -247,7 +247,7 @@ async def get_integration_containers(current_user: dict = Depends(get_current_us
 
 
 @router.get("/integrations/summary")
-async def get_integration_containers_summary():
+async def get_integration_containers_summary(current_user: dict = Depends(get_current_user)):
     """Lightweight read-only integration container health summary for local agent dashboards."""
     overview = get_integration_containers_overview()
     return {

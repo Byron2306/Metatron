@@ -19,7 +19,8 @@ Version: 1.0.0
 
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, BackgroundTasks, Depends
+from .dependencies import get_current_user, check_permission
 from pydantic import BaseModel, Field
 import asyncio
 import logging
@@ -41,7 +42,7 @@ from ebpf_kernel_sensors import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/kernel", tags=["Kernel Sensors"])
+router = APIRouter(prefix="/api/v1/kernel", tags=["Kernel Sensors"], dependencies=[Depends(get_current_user)])
 
 
 # High-risk syscalls shown on the Kernel Sensors page, mapped to the kernel

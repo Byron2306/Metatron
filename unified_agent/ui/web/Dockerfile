@@ -41,4 +41,4 @@ ENV PYTHONUNBUFFERED=1
 
 EXPOSE 5000
 
-CMD ["python", "app.py", "--host", "0.0.0.0", "--port", "5000"]
+CMD ["python", "app.py", "--port", "5000"]

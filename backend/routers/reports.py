@@ -819,7 +819,7 @@ async def stress_test_reports(
 
 
 @router.get("/health")
-async def report_health():
+async def report_health(current_user: dict = Depends(get_current_user)):
     """Check PDF generation health"""
     try:
         # Generate a minimal PDF
