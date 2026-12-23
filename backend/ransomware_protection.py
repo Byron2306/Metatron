@@ -1392,8 +1392,50 @@ class FileIntegrityMonitor:
         except Exception as exc:
             logger.warning("Failed to emit FIM alert: %s", exc)
 
+    async def _loop(self) -> None:
+        while getattr(self, "_running", False):
+            try:
+                await self.check_integrity()
+                self._scans_completed = getattr(self, "_scans_completed", 0) + 1
+                self._last_scan_at = datetime.now(timezone.utc).isoformat()
+            except Exception as exc:
+                logger.warning("FileIntegrityMonitor periodic scan error: %s", exc)
+            await asyncio.sleep(float(getattr(self, "poll_interval_seconds", 60.0)))
+
+    def start(self, poll_interval_seconds: Optional[float] = None) -> None:
+        if poll_interval_seconds is not None:
+            self.poll_interval_seconds = float(poll_interval_seconds)
+        elif not hasattr(self, "poll_interval_seconds"):
+            self.poll_interval_seconds = float(os.environ.get("SERAPH_FIM_POLL_INTERVAL", "60") or 60)
+        if getattr(self, "_running", False):
+            return
+        if not self.baseline:
+            self.build_baseline()
+        self._running = True
+        try:
+            loop = asyncio.get_running_loop()
+            self._task = loop.create_task(self._loop())
+        except RuntimeError:
+            self._running = False
+
+    async def stop(self) -> None:
+        self._running = False
+        task = getattr(self, "_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
     def get_status(self) -> Dict[str, Any]:
         return {
+            "running": bool(getattr(self, "_running", False)),
+            "host_scoped": any(str(p).startswith("/host/") for p in self.watched_paths),
+            "poll_interval_seconds": float(getattr(self, "poll_interval_seconds", 60.0)),
+            "scans_completed": int(getattr(self, "_scans_completed", 0)),
+            "last_scan_at": getattr(self, "_last_scan_at", None),
             "watched_paths": [str(p) for p in self.watched_paths],
             "baselined_files": len(self.baseline),
             "total_events": len(self.events),
@@ -1401,10 +1443,21 @@ class FileIntegrityMonitor:
         }
 
 
-fim_monitor = FileIntegrityMonitor(
-    watched_paths=[
-        p.strip()
-        for p in os.environ.get("SERAPH_FIM_PATHS", "/etc/passwd,/etc/group,/etc/hosts").split(",")
-        if p.strip()
+def _resolve_default_fim_paths() -> List[str]:
+    env_val = os.environ.get("SERAPH_FIM_PATHS", "").strip()
+    if env_val:
+        return [p.strip() for p in env_val.split(",") if p.strip()]
+    host_candidates = [
+        "/host/etc/passwd",
+        "/host/etc/group",
+        "/host/etc/hosts",
+        "/host/etc/sudoers",
+        "/host/etc/ssh/sshd_config",
     ]
-)
+    existing_host = [p for p in host_candidates if Path(p).exists()]
+    if existing_host:
+        return existing_host
+    return ["/etc/passwd", "/etc/group", "/etc/hosts"]
+
+
+fim_monitor = FileIntegrityMonitor(watched_paths=_resolve_default_fim_paths())

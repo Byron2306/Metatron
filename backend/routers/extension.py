@@ -31,8 +31,52 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)],
 )
 
-# Operator-managed dynamic blocklist (augmented by MongoDB blocked_domains & threat_intel)
-MALICIOUS_DOMAINS: Dict[str, str] = {}
+# Curated baseline malicious/phishing/C2 test & known-bad domains seeded into MongoDB on startup
+BASELINE_MALICIOUS_DOMAINS: Dict[str, str] = {
+    "malware-test.com": "baseline:malware_test_domain",
+    "phishing-example.org": "baseline:phishing_test_domain",
+    "evil-download.net": "baseline:malware_delivery",
+    "credential-steal.xyz": "baseline:credential_harvesting",
+    "cryptominer.io": "baseline:browser_cryptominer",
+    "ransomware-delivery.com": "baseline:ransomware_dropper",
+    "paypal-verify-login.tk": "baseline:brand_impersonation_phishing",
+    "microsoft-365-auth.ml": "baseline:credential_phishing",
+    "login-secure-update.gq": "baseline:credential_phishing",
+    "wallet-restore-seed.cf": "baseline:crypto_drainer",
+    "eicar-test-c2.invalid": "baseline:c2_beacon_test",
+    "cobalt-beacon-test.invalid": "baseline:c2_beacon_test",
+}
+
+# Operator-managed dynamic blocklist (augmented by MongoDB blocked_domains, threat_intel & alerts)
+MALICIOUS_DOMAINS: Dict[str, str] = dict(BASELINE_MALICIOUS_DOMAINS)
+
+
+async def seed_baseline_blocklist(db) -> int:
+    """Idempotently seed curated baseline malicious domains into MongoDB blocked_domains if absent."""
+    if db is None:
+        return 0
+    seeded = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for dom, reason in BASELINE_MALICIOUS_DOMAINS.items():
+        try:
+            res = await db.blocked_domains.update_one(
+                {"domain": dom},
+                {
+                    "$setOnInsert": {
+                        "domain": dom,
+                        "reason": reason,
+                        "active": True,
+                        "source": "seraph_baseline",
+                        "created_at": now_iso,
+                    }
+                },
+                upsert=True,
+            )
+            if getattr(res, "upserted_id", None) is not None:
+                seeded += 1
+        except Exception:
+            continue
+    return seeded
 
 HIGH_ABUSE_TLDS = {".tk", ".ml", ".ga", ".cf", ".gq", ".onion", ".bit"}
 PHISHING_BRAND_KEYWORDS = (
@@ -186,6 +230,17 @@ async def get_blocklist():
                 dom = str(doc.get("value") or doc.get("indicator") or "").strip().lower()
                 if dom and "." in dom and "/" not in dom:
                     domains.setdefault(dom, f"threat_intel:{doc.get('source', 'feed')}")
+        except Exception:
+            pass
+        try:
+            alert_docs = await db.alerts.find(
+                {"severity": {"$in": ["critical", "high"]}, "domain": {"$exists": True, "$ne": ""}},
+                {"_id": 0, "domain": 1, "title": 1},
+            ).to_list(500)
+            for doc in alert_docs:
+                dom = str(doc.get("domain") or "").strip().lower()
+                if dom and "." in dom and "/" not in dom:
+                    domains.setdefault(dom, f"alert:{doc.get('title', 'high_severity_alert')}")
         except Exception:
             pass
 

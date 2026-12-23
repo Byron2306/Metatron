@@ -231,7 +231,6 @@ class FirewallManager:
     @classmethod
     def configure_db(cls, db):
         cls._db = db
-        FirewallManager.configure_db(db)
 
     @classmethod
     def is_protected_ip(cls, ip: str) -> tuple[bool, str]:

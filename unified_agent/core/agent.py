@@ -15403,7 +15403,7 @@ class UnifiedAgent:
 
             body, headers = self.build_signed_heartbeat_request()
             self.last_heartbeat_attempt = datetime.now(timezone.utc)
-            self.last_heartbeat_signed = bool(headers.get("x-agent-signature"))
+            self.last_heartbeat_signed = bool(headers.get("X-Agent-Signature") or headers.get("x-agent-signature"))
             response = requests.post(
                 f"{self.config.server_url}/api/unified/agents/{self.config.agent_id}/heartbeat",
                 headers=headers,
