@@ -14,7 +14,7 @@ class OsqueryFleetIntegration:
     def __init__(self):
         self.fleet_base_url = os.environ.get("FLEET_BASE_URL", "").strip().rstrip("/")
         self.fleet_api_token = os.environ.get("FLEET_API_TOKEN", "").strip()
-        self.results_log = Path(os.environ.get("OSQUERY_RESULTS_LOG", "/var/log/osquery/osqueryd.results.log"))
+        self.results_log = Path((os.environ.get("OSQUERY_RESULTS_LOG") or "").strip() or "/var/log/osquery/osqueryd.results.log")
         # Demo mode is explicit opt-in only. Missing Fleet credentials must never
         # silently switch the dashboard to simulated hosts.
         demo_mode_raw = os.environ.get("OSQUERY_DEMO_MODE")
@@ -106,15 +106,6 @@ class OsqueryFleetIntegration:
         """Demo data is only served when explicitly opted in and Fleet is not configured."""
         return bool(self.demo_mode and not self.fleet_configured)
 
-    @property
-    def fleet_configured(self) -> bool:
-        return bool(self.fleet_base_url and self.fleet_api_token)
-
-    @property
-    def demo_active(self) -> bool:
-        """Demo data is only served when explicitly opted in and Fleet is not configured."""
-        return bool(self.demo_mode and not self.fleet_configured)
-
     def _fleet_headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.fleet_api_token:
@@ -154,22 +145,34 @@ class OsqueryFleetIntegration:
             return {}, str(exc)
 
     def _parse_results_log(self, limit: int = 100) -> List[Dict]:
-        if not self.results_log.exists():
+        snapshots_log = self.results_log.parent / "osqueryd.snapshots.log"
+        candidates = [self.results_log, snapshots_log]
+        if str(self.results_log).startswith("/var/lib/seraph-ai/"):
+            candidates.extend([Path("/var/log/osquery/osqueryd.results.log"), Path("/var/log/osquery/osqueryd.snapshots.log")])
+        seen = set()
+        paths = []
+        for p in candidates:
+            sp = str(p)
+            if sp not in seen and p.exists():
+                seen.add(sp)
+                paths.append(p)
+        if not paths:
             return []
 
         rows: List[Dict] = []
-        try:
-            with open(self.results_log, "r", encoding="utf-8", errors="ignore") as handle:
-                for raw in handle:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        except Exception:
-            return []
+        for path in paths:
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+                    for raw in handle:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            rows.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+            except Exception:
+                continue
 
         return list(reversed(rows))[:limit]
 
@@ -228,7 +231,7 @@ class OsqueryFleetIntegration:
         configured = self.fleet_configured
 
         if configured:
-            data, err = self._fleet_get("/api/latest/fleet/health")
+            data, err = self._fleet_get("/api/v1/fleet/me")
             fleet_reachable = not err and isinstance(data, dict)
             fleet_error = err
         elif not self.fleet_base_url:
