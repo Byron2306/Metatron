@@ -676,6 +676,13 @@ async def startup():
         decoy_listener_manager.set_database(db)
         fim_monitor.set_database(db)
         fim_monitor.build_baseline()
+        fim_monitor.start()
+
+        try:
+            from routers.extension import seed_baseline_blocklist
+            await seed_baseline_blocklist(db)
+        except Exception as _ext_exc:
+            logger.debug(f"Extension baseline blocklist seed skipped: {_ext_exc}")
 
         if os.environ.get("SERAPH_TELEMETRY_PIPELINE_ENABLED", "true").lower() in {"1", "true", "yes"}:
             telemetry_pipeline.start()
@@ -701,9 +708,11 @@ async def shutdown():
         from telemetry_pipeline import telemetry_pipeline
         from deception_engine import decoy_listener_manager
         from yara_scanner import automated_yara_scanner
+        from ransomware_protection import fim_monitor
         await telemetry_pipeline.stop()
         await decoy_listener_manager.stop()
         await automated_yara_scanner.stop()
+        await fim_monitor.stop()
     except Exception as e:
         logger.debug(f"Defense capability shutdown error: {e}")
     

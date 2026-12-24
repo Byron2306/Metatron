@@ -920,13 +920,62 @@ async def get_capabilities_status(current_user: dict = Depends(get_current_user)
         },
     }
 
+    try:
+        from telemetry_pipeline import telemetry_pipeline as _tp
+        _tp_status = _tp.get_status()
+    except Exception:
+        _tp_status = {"status": "degraded", "healthy": False, "error_count": 1, "consecutive_errors": 1, "last_error": "pipeline_unavailable"}
+
+    try:
+        from ransomware_protection import fim_monitor as _fim
+        _fim_status = _fim.get_status()
+    except Exception:
+        _fim_status = {"running": False, "baselined_files": 0, "watched_paths": []}
+
+    try:
+        from yara_scanner import automated_yara_scanner as _yara
+        _yara_status = _yara.get_status()
+    except Exception:
+        _yara_status = {"running": False, "watch_dirs": [], "rule_files_count": 0}
+
+    _tp_state = _tp_status.get("status", "degraded")
+    _tp_active = bool(_tp_status.get("healthy", False))
+
     active_sensors = {
-        "telemetry_pipeline": {"status": "active", "active_protection": True},
-        "sigma_live_evaluation": {"status": "active", "active_protection": True},
-        "incident_correlation": {"status": "active", "active_protection": True},
+        "telemetry_pipeline": {
+            "status": _tp_state,
+            "active_protection": _tp_active,
+            "running": bool(_tp_status.get("running", False)),
+            "error_count": int(_tp_status.get("error_count", 0)),
+            "consecutive_errors": int(_tp_status.get("consecutive_errors", 0)),
+            "last_error": _tp_status.get("last_error"),
+            "last_persisted_at": _tp_status.get("last_persisted_at"),
+            "alerts_created": int((_tp_status.get("stats") or {}).get("alerts_created", 0)),
+            "sigma_matches": int((_tp_status.get("stats") or {}).get("sigma_matches", 0)),
+            "es_indexed": int((_tp_status.get("stats") or {}).get("es_indexed", 0)),
+        },
+        "sigma_live_evaluation": {
+            "status": "active" if _tp_active else "degraded",
+            "active_protection": _tp_active,
+            "sigma_matches": int((_tp_status.get("stats") or {}).get("sigma_matches", 0)),
+        },
+        "incident_correlation": {"status": "active" if _tp_active else "degraded", "active_protection": _tp_active},
         "deception_decoys": {"status": "active", "active_protection": True},
-        "fim_and_canaries": {"status": "active", "active_protection": True},
-        "yara_automated": {"status": "active", "active_protection": True, "yara_cli": bool(_shutil.which("yara"))},
+        "fim_and_canaries": {
+            "status": "active" if _fim_status.get("baselined_files", 0) > 0 else "degraded",
+            "active_protection": bool(_fim_status.get("baselined_files", 0) > 0),
+            "running": bool(_fim_status.get("running", False)),
+            "host_scoped": bool(_fim_status.get("host_scoped", False)),
+            "baselined_files": int(_fim_status.get("baselined_files", 0)),
+            "watched_paths": _fim_status.get("watched_paths", []),
+        },
+        "yara_automated": {
+            "status": "active" if _yara_status.get("running") and _yara_status.get("watch_dirs") else "degraded",
+            "active_protection": bool(_yara_status.get("running") and _yara_status.get("watch_dirs")),
+            "yara_cli": bool(_shutil.which("yara")),
+            "watch_dirs": _yara_status.get("watch_dirs", []),
+            "rule_files_count": int(_yara_status.get("rule_files_count", 0)),
+        },
         "linux_identity_monitor": {"status": "active", "active_protection": True},
     }
 

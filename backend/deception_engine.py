@@ -1245,6 +1245,7 @@ class DecoyListenerManager:
 
             await telemetry_pipeline.ingest_normalized_alert(
                 {
+                    "type": "deception_decoy",
                     "source": "deception_decoy",
                     "title": f"Deception Decoy Contacted: {service_name} (port {dst_port})",
                     "rule_name": f"decoy_{service_name}",

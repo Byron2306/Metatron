@@ -258,6 +258,23 @@ class NoiseFilter:
         if is_pg_isready and (touches_shadow or "postgres" in container_name or "bloodhound" in container_name):
             return True, "suppressed_falco_pg_isready_shadow_healthcheck"
 
+        # Suppress pytest temporary file / test runner noise
+        if (
+            "pytest-of-" in fd_name
+            or "/tmp/pytest-" in fd_name
+            or "pytest-of-" in output
+            or "/tmp/pytest-" in output
+            or proc_name in {"pytest", "py.test"}
+        ):
+            return True, "suppressed_falco_pytest_temp_noise"
+
+        # Suppress benign packet-socket creation by SERAPH's own network sensors
+        if "packet socket created" in rule:
+            sensor_procs = {"capture", "arp-scan", "suricata", "zeek", "tcpdump", "arkime"}
+            sensor_containers = {"seraph-arkime-capture", "seraph-suricata", "seraph-zeek", "seraph-unified-agent"}
+            if proc_name in sensor_procs or container_name in sensor_containers or any(sp in output for sp in ("capture ", "arp-scan")):
+                return True, "suppressed_falco_benign_sensor_packet_socket"
+
         return False, None
 
     @staticmethod
@@ -278,6 +295,16 @@ class NoiseFilter:
             sig_id == 2100498 or "id check returned root" in sig_lower
         ):
             return True, "suppressed_suricata_mongodb_27017_root_id_fp"
+
+        if sig_id == 2221034 or "unrecognized authorization method" in sig_lower:
+            return True, "suppressed_suricata_es_auth_decoder_2221034"
+
+        src_ip = str(event.get("src_ip") or alert.get("src_ip") or "")
+        dst_ip = str(event.get("dest_ip") or alert.get("dest_ip") or "")
+        if (sig_id == 2006380 or "outgoing basic auth" in sig_lower) and (
+            is_internal_bridge_ip(src_ip) and is_internal_bridge_ip(dst_ip)
+        ):
+            return True, "suppressed_suricata_internal_bridge_basic_auth"
 
         if severity >= 3:
             if any(pat in sig_lower for pat in SURICATA_DECODER_NOISE_PATTERNS):
@@ -305,7 +332,15 @@ def _severity_from_falco(priority: str) -> str:
     return "low"
 
 
-def _severity_from_suricata(sev: Any) -> str:
+def _severity_from_suricata(sev: Any, alert: Optional[Dict[str, Any]] = None) -> str:
+    if isinstance(alert, dict):
+        sig = str(alert.get("signature") or "").strip().upper()
+        meta = alert.get("metadata") if isinstance(alert.get("metadata"), dict) else {}
+        sig_sevs = [str(v).lower() for v in (meta.get("signature_severity") or [])]
+        if sig.startswith("ET INFO") or sig.startswith("SURICATA ") or "informational" in sig_sevs:
+            return "low"
+        if "minor" in sig_sevs:
+            return "medium"
     try:
         s = int(sev)
     except (TypeError, ValueError):
@@ -334,7 +369,13 @@ def _mitre_for_event(source: str, title: str, tags: Optional[List[str]] = None) 
         return "T1071", "Command and Control"
     if "dns tunnel" in text or "exfil" in text:
         return "T1048", "Exfiltration"
-    if "canary" in text or "ransomware" in text or "encrypt" in text:
+    if "basic auth" in text or "unencrypted" in text or "cleartext" in text:
+        return "T1552", "Credential Access"
+    if (
+        "canary" in text
+        or "ransomware" in text
+        or re.search(r"\bencrypt(?:ed|ing|ion|or)?\b", text)
+    ):
         return "T1486", "Impact"
     if "decoy" in text or "honeypot" in text or "scan" in text:
         return "T1046", "Discovery"
@@ -376,7 +417,12 @@ class TelemetryPipeline:
             "sigma_matches": 0,
             "incidents_updated": 0,
             "es_indexed": 0,
+            "errors": 0,
         }
+        self.last_error: Optional[str] = None
+        self.last_error_at: Optional[str] = None
+        self.last_persisted_at: Optional[str] = None
+        self.consecutive_errors: int = 0
 
     def set_database(self, db) -> None:
         self._db = db
@@ -442,7 +488,7 @@ class TelemetryPipeline:
 
         alert = raw.get("alert") if isinstance(raw.get("alert"), dict) else raw
         sig = str(alert.get("signature") or "Suricata Alert")
-        severity = _severity_from_suricata(alert.get("severity"))
+        severity = _severity_from_suricata(alert.get("severity"), alert)
         technique, tactic = _mitre_for_event("suricata", sig, [str(alert.get("category") or "")])
 
         return {
@@ -497,6 +543,11 @@ class TelemetryPipeline:
             except ImportError:
                 from backend.sigma_engine import sigma_engine
 
+            if not getattr(sigma_engine, "rules", None):
+                try:
+                    sigma_engine.load_rules()
+                except Exception:
+                    pass
             sigma_event = {
                 "Image": normalized.get("process_name") or "",
                 "CommandLine": normalized.get("cmdline") or normalized.get("message") or "",
@@ -505,6 +556,9 @@ class TelemetryPipeline:
                 "DestinationIp": normalized.get("dest_ip") or "",
                 "DestinationPort": normalized.get("dest_port") or "",
                 "QueryName": normalized.get("domain") or "",
+                "process_name": normalized.get("process_name") or "",
+                "cmdline": normalized.get("cmdline") or "",
+                "file_path": normalized.get("file_path") or "",
                 "rule": normalized.get("rule_name") or normalized.get("title") or "",
                 "message": normalized.get("message") or "",
                 "source": normalized.get("source") or "",
@@ -612,6 +666,7 @@ class TelemetryPipeline:
         alert_doc = {
             "id": alert_id,
             "fingerprint": fp,
+            "type": str(normalized.get("type") or normalized.get("category") or normalized.get("source") or "security_alert"),
             "source": normalized.get("source", "telemetry"),
             "title": normalized.get("title", "Security Alert"),
             "rule_name": normalized.get("rule_name") or normalized.get("title", "Security Alert"),
@@ -634,12 +689,22 @@ class TelemetryPipeline:
             "hit_count": 1,
             "first_seen": now_iso,
             "last_seen": now_iso,
+            "created_at": now_iso,
             "timestamp": normalized.get("timestamp") or now_iso,
         }
 
         if self._db is not None:
-            await self._db.alerts.insert_one(dict(alert_doc))
-            self.stats["alerts_created"] += 1
+            try:
+                await self._db.alerts.insert_one(dict(alert_doc))
+                self.stats["alerts_created"] += 1
+                self.last_persisted_at = now_iso
+                self.consecutive_errors = 0
+            except Exception as exc:
+                self.stats["errors"] += 1
+                self.consecutive_errors += 1
+                self.last_error = str(exc)
+                self.last_error_at = datetime.now(timezone.utc).isoformat()
+                raise
 
             if alert_doc["severity"] in {"high", "critical"}:
                 threat_doc = {
@@ -775,7 +840,13 @@ class TelemetryPipeline:
         while self._running:
             try:
                 await self.poll_once()
+                if self.consecutive_errors > 0 and self.last_persisted_at:
+                    self.consecutive_errors = 0
             except Exception as exc:
+                self.stats["errors"] += 1
+                self.consecutive_errors += 1
+                self.last_error = str(exc)
+                self.last_error_at = datetime.now(timezone.utc).isoformat()
                 logger.warning("TelemetryPipeline poll error: %s", exc)
             await asyncio.sleep(self.poll_interval_seconds)
 
@@ -800,11 +871,25 @@ class TelemetryPipeline:
             self._task = None
 
     def get_status(self) -> Dict[str, Any]:
+        degraded = self.consecutive_errors > 0
+        if not self._running:
+            status = "degraded" if degraded else "stopped"
+        elif degraded:
+            status = "degraded"
+        else:
+            status = "active"
         return {
             "running": self._running,
+            "healthy": self._running and not degraded,
+            "status": status,
             "dedup_window_seconds": self.dedup_window_seconds,
             "poll_interval_seconds": self.poll_interval_seconds,
             "active_dedup_fingerprints": len(self._dedup_cache),
+            "error_count": int(self.stats.get("errors", 0)),
+            "consecutive_errors": self.consecutive_errors,
+            "last_error": self.last_error,
+            "last_error_at": self.last_error_at,
+            "last_persisted_at": self.last_persisted_at,
             "stats": dict(self.stats),
         }
 

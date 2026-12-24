@@ -50,7 +50,18 @@ class AutomatedYaraScanner:
         default_rules = Path(__file__).resolve().parent / "yara_rules"
         self.rules_dir = Path(rules_dir) if rules_dir else default_rules
         env_dirs = [d.strip() for d in os.environ.get("SERAPH_YARA_WATCH_DIRS", "").split(",") if d.strip()]
-        self.watch_dirs: List[Path] = [Path(d) for d in (watch_dirs if watch_dirs is not None else env_dirs)]
+        if watch_dirs is not None:
+            resolved_dirs = [Path(d) for d in watch_dirs]
+        elif env_dirs:
+            resolved_dirs = [Path(d) for d in env_dirs]
+        else:
+            default_shared = [
+                Path("/var/lib/seraph-agent-state/quarantine"),
+                Path("/var/lib/seraph-agent-state/triage"),
+                Path("/var/lib/anti-ai-defense/quarantine"),
+            ]
+            resolved_dirs = [d for d in default_shared if d.exists()]
+        self.watch_dirs: List[Path] = resolved_dirs
         self.poll_interval_seconds = poll_interval_seconds
         self.max_file_size_bytes = max_file_size_bytes
         self._seen_matches: Set[Tuple[str, str]] = set()

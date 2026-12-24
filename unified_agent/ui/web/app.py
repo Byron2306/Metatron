@@ -368,16 +368,22 @@ class WebAgentBridge:
             self.monolithic_init_error = "Monolithic core import failed"
             return
         try:
-            # Load persisted auth state if available (created by start_local.sh)
-            auth_file = _agent_root / "agent_auth.json"
+            # Load persisted auth state if available (SERAPH_AGENT_AUTH_FILE or local fallback)
+            env_auth = os.environ.get("SERAPH_AGENT_AUTH_FILE", "").strip()
+            candidate_auth_files = []
+            if env_auth:
+                candidate_auth_files.append(Path(env_auth))
+            candidate_auth_files.append(_agent_root / "agent_auth.json")
             persisted_auth = {}
-            if auth_file.exists():
-                try:
-                    with open(auth_file, "r") as f:
-                        persisted_auth = json.load(f)
-                    self.log(f"Loaded persisted agent auth for {persisted_auth.get('agent_id')}")
-                except Exception as e:
-                    self.log(f"Failed to load agent_auth.json: {e}", "WARN")
+            for auth_file in candidate_auth_files:
+                if auth_file.exists():
+                    try:
+                        with open(auth_file, "r", encoding="utf-8") as f:
+                            persisted_auth = json.load(f)
+                        self.log(f"Loaded persisted agent auth for {persisted_auth.get('agent_id')} from {auth_file}")
+                        break
+                    except Exception as e:
+                        self.log(f"Failed to load {auth_file}: {e}", "WARN")
 
             mono_cfg = MonolithicAgentConfig(
                 server_url=(
@@ -406,8 +412,17 @@ class WebAgentBridge:
             )
             self.monolithic_agent = MonolithicUnifiedAgent(config=mono_cfg)
             self.monolithic_agent.monitor_fleet_provider = self._build_auxiliary_monitor_fleet
+            if persisted_auth.get("auth_token"):
+                self.monolithic_agent.registered = True
+                try:
+                    self.agent.config.agent_id = mono_cfg.agent_id
+                    self.agent.config.auth_token = mono_cfg.auth_token
+                    self.agent.registered = True
+                except Exception:
+                    pass
             self.log("Monolithic core bridge initialized for canonical UI")
             self._maybe_autoboot_vpn()
+            self._maybe_autostart_monitoring_and_heartbeat()
         except Exception as e:
             self.monolithic_init_error = str(e)
             self.log(f"Monolithic core bridge failed: {e}", "WARN")
@@ -469,6 +484,33 @@ class WebAgentBridge:
                 "details": volatility,
             },
         }
+
+    def _maybe_autostart_monitoring_and_heartbeat(self):
+        """Auto-start host monitoring and a dedicated signed heartbeat loop on boot."""
+        auto_start = str(os.environ.get("SERAPH_AGENT_AUTO_START_MONITORING", "true")).lower() in {"1", "true", "yes", "on"}
+        if not auto_start or self.monolithic_agent is None:
+            return
+        if getattr(self, "_heartbeat_thread_started", False):
+            return
+        self._heartbeat_thread_started = True
+        self.monitoring_active = True
+
+        def _hb_loop():
+            interval = max(15, int(getattr(self.monolithic_agent.config, "heartbeat_interval", 30) or 30))
+            time.sleep(2)
+            while True:
+                try:
+                    if self.monolithic_agent is not None:
+                        ok = self.monolithic_agent.heartbeat()
+                        if ok:
+                            self.monolithic_agent.registered = True
+                            self.agent.registered = True
+                except Exception as exc:
+                    self.log(f"Background heartbeat error: {exc}", "WARN")
+                time.sleep(interval)
+
+        threading.Thread(target=_hb_loop, daemon=True, name="seraph-heartbeat").start()
+        self.log("Auto-started host monitoring and signed heartbeat loop")
 
     def _maybe_autoboot_vpn(self):
         """Auto-configure the local VPN when agent config enables it."""
