@@ -254,7 +254,7 @@ def probe_fleet(timeout: float = 4.0) -> Dict[str, Any]:
 
 
 def probe_osquery() -> Dict[str, Any]:
-    results_path = Path(_env("OSQUERY_RESULTS_LOG", "/var/log/osquery/osqueryd.results.log"))
+    results_path = Path(_env("OSQUERY_RESULTS_LOG") or "/var/log/osquery/osqueryd.results.log")
     snapshots_path = results_path.parent / "osqueryd.snapshots.log"
     candidate_paths = [p for p in (results_path, snapshots_path) if p.exists()]
     if not candidate_paths:
@@ -303,6 +303,9 @@ def probe_osquery() -> Dict[str, Any]:
     }
 
 
+_BLOODHOUND_JWT_CACHE: Dict[str, str] = {}
+
+
 def probe_bloodhound(timeout: float = 5.0) -> Dict[str, Any]:
     base_url = _env("BLOODHOUND_URL").rstrip("/")
     user = _env("BLOODHOUND_ADMIN_USER")
@@ -316,6 +319,28 @@ def probe_bloodhound(timeout: float = 5.0) -> Dict[str, Any]:
         }
     try:
         if user and password:
+            cache_key = f"{base_url}|{user}"
+            jwt = _BLOODHOUND_JWT_CACHE.get(cache_key, "")
+            if jwt:
+                dst, ddata = _http_request(
+                    "GET",
+                    f"{base_url}/api/v2/available-domains",
+                    headers={"Authorization": f"Bearer {jwt}"},
+                    timeout=timeout,
+                )
+                if dst == 200:
+                    domains = ddata.get("data") or []
+                    return {
+                        "status": "active",
+                        "active_protection": True,
+                        "reachable": True,
+                        "authenticated": True,
+                        "base_url": base_url,
+                        "domains_count": len(domains),
+                        "ad_data_ingested": len(domains) > 0,
+                    }
+                _BLOODHOUND_JWT_CACHE.pop(cache_key, None)
+
             lst, ldata = _http_request(
                 "POST",
                 f"{base_url}/api/v2/login",
@@ -324,6 +349,8 @@ def probe_bloodhound(timeout: float = 5.0) -> Dict[str, Any]:
             )
             if lst == 200:
                 jwt = (ldata.get("data") or {}).get("session_token", "")
+                if jwt:
+                    _BLOODHOUND_JWT_CACHE[cache_key] = jwt
                 dst, ddata = _http_request(
                     "GET",
                     f"{base_url}/api/v2/available-domains",

@@ -14,7 +14,7 @@ class OsqueryFleetIntegration:
     def __init__(self):
         self.fleet_base_url = os.environ.get("FLEET_BASE_URL", "").strip().rstrip("/")
         self.fleet_api_token = os.environ.get("FLEET_API_TOKEN", "").strip()
-        self.results_log = Path(os.environ.get("OSQUERY_RESULTS_LOG", "/var/log/osquery/osqueryd.results.log"))
+        self.results_log = Path((os.environ.get("OSQUERY_RESULTS_LOG") or "").strip() or "/var/log/osquery/osqueryd.results.log")
         # Demo mode is explicit opt-in only. Missing Fleet credentials must never
         # silently switch the dashboard to simulated hosts.
         demo_mode_raw = os.environ.get("OSQUERY_DEMO_MODE")
