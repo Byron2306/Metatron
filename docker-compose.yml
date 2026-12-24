@@ -387,7 +387,8 @@ services:
   falco:
     image: falcosecurity/falco:latest
     container_name: seraph-falco
-    restart: "no"
+    # unless-stopped: a failed rules hot-reload exits Falco; "no" left it down (24 Dec 01:08 SAST).
+    restart: unless-stopped
     privileged: true
     pid: host
     security_opt:
@@ -406,6 +407,10 @@ services:
       - /sys/fs/bpf:/sys/fs/bpf
       - /usr:/host/usr:ro
       - ./config/falco.yaml:/etc/falco/falco.yaml:ro
+      # Local rules live in git (validated in CI-style by scripts/validate_falco_local_rules.sh).
+      # Without this mount the rules sat in the container writable layer and were only
+      # updated by ad-hoc `docker cp`, which is how the invalid `priority: HIGH` file got in.
+      - ./config/falco_rules.local.yaml:/etc/falco/falco_rules.local.yaml:ro
       - falco_data:/var/log/falco
     command: >
       /usr/bin/falco
@@ -473,19 +478,28 @@ services:
           fi
           echo "Staged rules invalid/unavailable; retaining last-known-good ruleset."
         fi
+        # SURICATA_INTERFACE: one interface or a comma-separated list, e.g. "seraph-br0,wlp4s0".
         CAPTURE_IFACE="${SURICATA_INTERFACE:-seraph-br0}"
-        if ! ip link show "$$CAPTURE_IFACE" >/dev/null 2>&1; then
-          if ip link show seraph-br0 >/dev/null 2>&1; then
-            echo "Suricata capture interface '$$CAPTURE_IFACE' does not exist; falling back to seraph-br0."
-            CAPTURE_IFACE=seraph-br0
+        IFACE_ARGS=""
+        for i in $$(echo "$$CAPTURE_IFACE" | tr ',' ' '); do
+          if ip link show "$$i" >/dev/null 2>&1; then
+            IFACE_ARGS="$$IFACE_ARGS -i $$i"
           else
-            echo "Suricata capture interface '$$CAPTURE_IFACE' does not exist. Set SURICATA_INTERFACE to one of:"
+            echo "Suricata capture interface '$$i' does not exist; skipping it."
+          fi
+        done
+        if [ -z "$$IFACE_ARGS" ]; then
+          if ip link show seraph-br0 >/dev/null 2>&1; then
+            echo "No requested Suricata capture interface exists; falling back to seraph-br0."
+            IFACE_ARGS="-i seraph-br0"
+          else
+            echo "No requested Suricata capture interface exists. Set SURICATA_INTERFACE to one of:"
             ip -o link show | awk -F': ' '{print "  " $$2}' | sed 's/@.*//'
             exit 1
           fi
         fi
-        echo "Starting Suricata on interface $${CAPTURE_IFACE}..."
-        exec suricata -i "$$CAPTURE_IFACE" \
+        echo "Starting Suricata on interface(s)$${IFACE_ARGS//-i/}..."
+        exec suricata $$IFACE_ARGS \
           --set default-rule-path=/var/lib/suricata/rules/current \
           --set rule-files[0]=suricata.rules \
           -l /var/log/suricata
@@ -521,17 +535,28 @@ services:
       - |
         set -e
         mkdir -p /opt/arkime/etc /opt/arkime/raw /opt/arkime/logs
+        # ARKIME_INTERFACE: one interface or a comma-separated list, e.g. "seraph-br0,wlp4s0".
+        # Arkime takes multiple interfaces as a ';'-separated list.
         CAPTURE_IFACE="${ARKIME_INTERFACE:-seraph-br0}"
-        if ! ip link show "$$CAPTURE_IFACE" >/dev/null 2>&1; then
-          if ip link show seraph-br0 >/dev/null 2>&1; then
-            echo "Arkime capture interface '$$CAPTURE_IFACE' does not exist; falling back to seraph-br0."
-            CAPTURE_IFACE=seraph-br0
+        ARKIME_IFACES=""
+        for i in $$(echo "$$CAPTURE_IFACE" | tr ',' ' '); do
+          if ip link show "$$i" >/dev/null 2>&1; then
+            ARKIME_IFACES="$${ARKIME_IFACES:+$$ARKIME_IFACES;}$$i"
           else
-            echo "Arkime capture interface '$$CAPTURE_IFACE' does not exist. Set ARKIME_INTERFACE to one of:"
+            echo "Arkime capture interface '$$i' does not exist; skipping it."
+          fi
+        done
+        if [ -z "$$ARKIME_IFACES" ]; then
+          if ip link show seraph-br0 >/dev/null 2>&1; then
+            echo "No requested Arkime capture interface exists; falling back to seraph-br0."
+            ARKIME_IFACES=seraph-br0
+          else
+            echo "No requested Arkime capture interface exists. Set ARKIME_INTERFACE to one of:"
             ip -o link show | awk -F': ' '{print "  " $$2}' | sed 's/@.*//'
             exit 1
           fi
         fi
+        CAPTURE_IFACE="$$ARKIME_IFACES"
         umask 077
         RUNTIME_CFG=/tmp/arkime-runtime.ini
         cp /opt/arkime/etc/config.ini "$$RUNTIME_CFG"
