@@ -886,33 +886,40 @@ async def get_observation_alert_lineage(
     return await build_event_to_alert_lineage(get_db(), observation_ids=obs_ids, alert_id=alert_id)
 
 
+@router.get("/tools/live-status")
+async def get_live_tools_status(current_user: dict = Depends(get_current_user)):
+    """Run live non-destructive health probes against Arkime Viewer, Velociraptor, Fleet, osquery, BloodHound, and SpiderFoot."""
+    from security_tools_probe import probe_all_security_tools
+    tools = await asyncio.to_thread(probe_all_security_tools)
+    return {"tools": tools}
+
+
+@router.get("/arkime/sessions")
+async def get_arkime_sessions(
+    length: int = 10,
+    expression: str = "",
+    current_user: dict = Depends(get_current_user),
+):
+    """Query live packet capture sessions from Arkime Viewer."""
+    from security_tools_probe import query_arkime_sessions
+    return await asyncio.to_thread(query_arkime_sessions, length, expression)
+
+
 @router.get("/capabilities-status")
 async def get_capabilities_status(current_user: dict = Depends(get_current_user)):
     """Return honest capability status separating active protection from optional/unconfigured tools."""
-    import os as _os
     import shutil as _shutil
+    from security_tools_probe import probe_all_security_tools
+
+    live_tools = await asyncio.to_thread(probe_all_security_tools)
 
     optional_tools = {
-        "velociraptor": {
-            "status": "optional_idle" if _os.environ.get("VELOCIRAPTOR_CONFIG") else "not_configured",
-            "active_protection": False,
-            "reason": "Optional DFIR tool; requires Velociraptor server/client enrollment to collect live host artifacts.",
-        },
-        "osquery": {
-            "status": "optional_idle" if _os.environ.get("FLEET_URL") else "not_configured",
-            "active_protection": False,
-            "reason": "Optional endpoint query tool; Fleet/osquery enrollment not configured.",
-        },
-        "fleet": {
-            "status": "optional_idle" if _os.environ.get("FLEET_URL") else "not_configured",
-            "active_protection": False,
-            "reason": "Optional osquery fleet manager; not enrolled.",
-        },
-        "bloodhound": {
-            "status": "optional_idle" if _os.environ.get("BLOODHOUND_INGESTED") else "not_configured",
-            "active_protection": False,
-            "reason": "Optional Active Directory attack-path graph; no AD domain data ingested on standalone Linux host.",
-        },
+        "arkime_viewer": live_tools["arkime_viewer"],
+        "velociraptor": live_tools["velociraptor"],
+        "osquery": live_tools["osquery"],
+        "fleet": live_tools["fleet"],
+        "bloodhound": live_tools["bloodhound"],
+        "spiderfoot": live_tools["spiderfoot"],
         "cuckoo": {
             "status": "not_configured",
             "active_protection": False,
@@ -978,6 +985,11 @@ async def get_capabilities_status(current_user: dict = Depends(get_current_user)
         },
         "linux_identity_monitor": {"status": "active", "active_protection": True},
     }
+
+    for _tool_key in ("arkime_viewer", "velociraptor", "fleet", "osquery", "bloodhound", "spiderfoot"):
+        _tinfo = live_tools.get(_tool_key) or {}
+        if _tinfo.get("status") == "active":
+            active_sensors[_tool_key] = _tinfo
 
     return {
         "active_capabilities": active_sensors,
