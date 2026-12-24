@@ -12,8 +12,13 @@
 # took seraph-falco down on 24 Dec 2026.
 set -uo pipefail
 
-HERE="$(cd "$(dirname "$0")/.." && pwd)"
-RULES="${1:-$HERE/config/falco_rules.local.yaml}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$HERE/../config/falco_rules.local.yaml" ]; then
+  DEF="$HERE/../config/falco_rules.local.yaml"   # repo layout
+else
+  DEF="$HERE/falco_rules.local.yaml"              # staged bundle layout
+fi
+RULES="${1:-$DEF}"
 IMAGE="${FALCO_IMAGE:-falcosecurity/falco:latest}"
 
 if [ ! -f "$RULES" ]; then
