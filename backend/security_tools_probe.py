@@ -254,9 +254,19 @@ def probe_fleet(timeout: float = 4.0) -> Dict[str, Any]:
 
 
 def probe_osquery() -> Dict[str, Any]:
-    results_path = Path(_env("OSQUERY_RESULTS_LOG") or "/var/log/osquery/osqueryd.results.log")
+    env_log = _env("OSQUERY_RESULTS_LOG")
+    results_path = Path(env_log or "/var/log/osquery/osqueryd.results.log")
     snapshots_path = results_path.parent / "osqueryd.snapshots.log"
-    candidate_paths = [p for p in (results_path, snapshots_path) if p.exists()]
+    search_list = [results_path, snapshots_path]
+    if not env_log or env_log.startswith("/var/lib/seraph-ai/"):
+        search_list.extend([Path("/var/log/osquery/osqueryd.results.log"), Path("/var/log/osquery/osqueryd.snapshots.log")])
+    seen = set()
+    candidate_paths = []
+    for p in search_list:
+        sp = str(p)
+        if sp not in seen and p.exists():
+            seen.add(sp)
+            candidate_paths.append(p)
     if not candidate_paths:
         return {
             "status": "not_configured",
@@ -295,8 +305,8 @@ def probe_osquery() -> Dict[str, Any]:
     return {
         "status": "active" if active else "degraded",
         "active_protection": active,
-        "results_log_exists": results_path.exists(),
-        "snapshots_log_exists": snapshots_path.exists(),
+        "results_log_exists": any(p.name == "osqueryd.results.log" for p in candidate_paths),
+        "snapshots_log_exists": any(p.name == "osqueryd.snapshots.log" for p in candidate_paths),
         "recent_records": records,
         "hosts_count": len(hosts),
         "scheduled_queries_seen": sorted(queries)[:20],

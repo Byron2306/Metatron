@@ -146,7 +146,16 @@ class OsqueryFleetIntegration:
 
     def _parse_results_log(self, limit: int = 100) -> List[Dict]:
         snapshots_log = self.results_log.parent / "osqueryd.snapshots.log"
-        paths = [p for p in (self.results_log, snapshots_log) if p.exists()]
+        candidates = [self.results_log, snapshots_log]
+        if str(self.results_log).startswith("/var/lib/seraph-ai/"):
+            candidates.extend([Path("/var/log/osquery/osqueryd.results.log"), Path("/var/log/osquery/osqueryd.snapshots.log")])
+        seen = set()
+        paths = []
+        for p in candidates:
+            sp = str(p)
+            if sp not in seen and p.exists():
+                seen.add(sp)
+                paths.append(p)
         if not paths:
             return []
 
